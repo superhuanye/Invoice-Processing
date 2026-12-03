@@ -9,14 +9,8 @@ from pathlib import Path, PureWindowsPath
 _LOG = logging.getLogger(__name__)
 
 RULES_FILENAME = '分类规则.json'
-DEFAULT_RULES = {
-    '深度求索': 'deepseek',
-    '火山引擎': '火山引擎',
-    '通义云启': '千问',
-    '通义千问': '千问',
-    '腾讯云': 'WorkBuddy',
-    '春田知韵': '豆包',
-}
+# No built-in brand rules: folder names are whatever the user chooses.
+DEFAULT_RULES: dict[str, str] = {}
 _INVALID = '<>:"/\\|?*'
 
 
@@ -33,7 +27,7 @@ def _safe_folder(value: str) -> str | None:
 
 
 def load_rules(data_dir: Path) -> dict[str, str]:
-    '''Read the editable rules file, creating it with defaults on first use.'''
+    '''Read the editable rules file, creating an empty one on first use.'''
     path = Path(data_dir) / RULES_FILENAME
     if path.is_file():
         try:

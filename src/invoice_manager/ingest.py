@@ -13,7 +13,6 @@ from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 from typing import Literal
-from uuid import uuid4
 
 from .classify import folder_for_seller
 from .config import AppConfig, SAMPLE_FILENAME
@@ -74,6 +73,18 @@ def _check_components(path: Path) -> None:
                     else PureWindowsPath(part).is_reserved())
         if ':' in part or part.endswith((' ', '.')) or reserved:
             raise ValueError('Ambiguous file path component')
+
+
+def _upload_names(name: str):
+    '''Prefer the original filename; disambiguate collisions with a second-precision stamp.'''
+    yield name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    yield f'{stem}-{stamp}{suffix}'
+    index = 2
+    while True:
+        yield f'{stem}-{stamp}-{index}{suffix}'
+        index += 1
 
 
 def _file_stamp(path: Path) -> _FileStamp:
@@ -195,14 +206,14 @@ class InvoiceIngestor:
             if _file_stamp(path) != before:
                 raise _FileChanged('Invoice changed while it was being read')
             if relative is None:
-                result = self._publish_upload(name, suffix, payload, digest.hexdigest(), mime, metadata)
+                result = self._publish_upload(name, payload, digest.hexdigest(), mime, metadata)
             else:
                 result = self.repository.register_file(original_name=name, relative_path=relative,
                     sha256=digest.hexdigest(), mime_type=mime, source=source, metadata=metadata)
         return IngestResult(result.invoice, result.created, self.possible_duplicates(result.invoice))
 
     def _publish_upload(
-        self, name: str, suffix: str, payload: bytearray, digest: str, mime: str,
+        self, name: str, payload: bytearray, digest: str, mime: str,
         metadata: InvoiceMetadata,
     ) -> RegistrationResult:
         originals = self.config.originals_dir
@@ -229,8 +240,8 @@ class InvoiceIngestor:
                 stream.close()
                 if directory_chain(destination_root) != original_chain or directory_chain(stage) != stage_chain:
                     raise _FileChanged('Upload directories changed during intake')
-                while True:
-                    destination = destination_root / (uuid4().hex + suffix)
+                for candidate in _upload_names(name):
+                    destination = destination_root / candidate
                     try:
                         # Same-volume publication: atomic and never replaces a destination.
                         os.link(temporary, destination)
