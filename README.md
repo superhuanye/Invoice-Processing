@@ -1,6 +1,6 @@
 # 本机发票管理（Windows）
 
-在浏览器中登记、核对和筛选发票，生成 A4 横向四合一报销 PDF。运行时无需网络；票据和电子发票台账留在本机。不自动打印、不提交报销，生成 PDF 不等于标记已报销。DSH 项目入口：[发票管理 Skill](.dsh/skills/invoice-manager/SKILL.md)。用户手册：[docs/README.md](docs/README.md)（含安装、首次设置、日常使用、备份恢复与常见问题，可自行导出 PDF）。
+在浏览器中登记、核对和筛选发票，生成 A4 横向四合一报销 PDF。运行时无需网络；票据和电子发票台账留在本机。不自动打印、不提交报销，生成 PDF 不等于标记已报销。DSH 项目入口：[发票管理 Skill](.dsh/skills/invoice-manager/SKILL.md)。用户手册：[Markdown](docs/README.md) · [PDF](docs/README.pdf)（含安装、首次设置、日常使用、备份恢复与常见问题）。
 
 ## 安装和启动
 
