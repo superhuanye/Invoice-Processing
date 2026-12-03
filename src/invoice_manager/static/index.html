@@ -4,14 +4,14 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
-    <title>发票台账</title>
+    <title>电子发票台账</title>
     <link rel="stylesheet" href="/static/app.css" />
     <script src="/static/app.js" defer></script>
   </head>
   <body>
     <header class="topbar">
-      <a class="brand" href="/" aria-label="发票台账首页"
-        ><span class="brand-mark">票</span><span>发票台账</span></a
+      <a class="brand" href="/" aria-label="电子发票台账首页"
+        ><span class="brand-mark">票</span><span>电子发票台账</span></a
       >
       <div class="top-meta">
         <span id="monitor-pill" class="pill">正在检查</span
@@ -97,7 +97,7 @@
         <section class="stats" aria-label="发票状态数量">
           <article class="stat-card total">
             <span>发票总数</span><strong id="count-total">0</strong
-            ><small>本机台账</small>
+            ><small>本机电子发票台账</small>
           </article>
           <article class="stat-card">
             <span>待核对</span><strong id="count-pending_review">0</strong
@@ -121,7 +121,7 @@
           <div class="panel ledger-panel">
             <div class="section-head">
               <div>
-                <div class="eyebrow">台账记录</div>
+                <div class="eyebrow">电子发票台账记录</div>
                 <h2>发票列表</h2>
               </div>
               <a class="text-link" href="/api/export?format=xlsx">导出 Excel</a>
@@ -259,7 +259,7 @@
             </section>
             <section class="panel export-panel">
               <div class="eyebrow">本地文件</div>
-              <h2>导出台账</h2>
+              <h2>导出电子发票台账</h2>
               <p>
                 CSV
                 在表格软件中打开时，软件可能自动识别并改写票号格式。建议优先使用

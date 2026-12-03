@@ -155,7 +155,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
             except Exception as error:
                 # Keep the UI available for a safe reconfiguration; health reports the error.
                 in_use = "already open" in str(error).casefold()
-                state["startup_error"] = "此发票目录已在另一个应用实例打开。请切换到现有窗口。" if in_use else "配置目录或台账不可用，请检查备份后重新选择目录。"
+                state["startup_error"] = "此发票目录已在另一个应用实例打开。请切换到现有窗口。" if in_use else "配置目录或电子发票台账不可用，请检查备份后重新选择目录。"
                 state["startup_error_code"] = "directory_in_use" if in_use else "configuration_error"
         yield
         monitor = state.get("monitor")

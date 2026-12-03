@@ -297,7 +297,7 @@
     $("app-content").hidden = true;
     $("setup-title").textContent = "更换发票管理目录";
     $("setup-error").textContent =
-      "请先预览新目录，确认后切换；原目录台账保留。";
+      "请先预览新目录，确认后切换；原目录电子发票台账保留。";
   });
   $("refresh-status").addEventListener("click", () => refresh());
   $("pending-batches").addEventListener("change", selectSavedBatch);
@@ -619,7 +619,7 @@
     }
   });
   $("confirm-batch").addEventListener("click", async () => {
-    if (!batchId || !confirm("确认此批次已完成报销？此操作会更新台账状态。"))
+    if (!batchId || !confirm("确认此批次已完成报销？此操作会更新电子发票台账状态。"))
       return;
     try {
       await write("/api/batches/" + batchId + "/confirm", {});

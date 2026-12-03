@@ -32,7 +32,7 @@ def export_csv(rows) -> bytes:
 def export_xlsx(rows) -> bytes:
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "发票台账"
+    sheet.title = "电子发票台账"
     sheet.append(["票号", "开票日期", "销售方", "金额（分）", "税额（分）", "状态", "原始文件名", "来源", "导入时间", "备注"])
     for row in rows:
         meta = row.metadata
