@@ -32,10 +32,13 @@ def _lock(fd: int) -> None:
 
 
 @contextmanager
-def ledger_lock(config: AppConfig) -> Iterator[None]:
+def ledger_lock(config: AppConfig, *, create_parent: bool = False) -> Iterator[None]:
     """Keep the lock open until the application stops using this ledger."""
     path = absolute_path(config.data_dir / 'app.lock')
     directory_chain(path.parent)
+    if create_parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        directory_chain(path.parent)
     try:
         _check_lock_file(path, path.lstat())
     except FileNotFoundError:

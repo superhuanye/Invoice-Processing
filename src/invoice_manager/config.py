@@ -1,6 +1,6 @@
 """Manage the selected root and preview first-run candidates."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import json
 import os
@@ -147,8 +147,9 @@ def initialize_root(
     selection: Iterable[str | Path],
     *,
     preview: RootPreview | None = None,
+    before_write: Callable[[AppConfig], None] | None = None,
 ) -> RootInitialization:
-    """Consume a preview to confirm setup with the caller's explicit selection."""
+    """Validate the preview and selection before invoking the caller’s pre-write lock hook."""
     config = _root_config(path)
     with _PREVIEW_LOCK:
         issued = _PREVIEWS.pop(preview, None) if type(preview) is RootPreview else None
@@ -167,6 +168,8 @@ def initialize_root(
     for directory in managed_dirs:
         directory_chain(directory)
 
+    if before_write is not None:
+        before_write(config)
     initialize_database(config.db_path)
     for directory in managed_dirs:
         directory_chain(directory)

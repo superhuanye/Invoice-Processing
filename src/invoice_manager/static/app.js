@@ -569,6 +569,7 @@
     $("generate-batch").disabled = true;
     try {
       const result = await write("/api/batches", {
+        preview_id: batchPreview.preview_id,
         invoice_ids: batchPreview.invoice_ids,
         request_id: crypto.randomUUID().replaceAll("-", ""),
         page_choices: choices,
@@ -594,6 +595,7 @@
       toast("PDF 已生成；请自行核对、打印和提交报销。");
       await refresh();
     } catch (e) {
+      invalidateBatch();
       toast(e.message);
     } finally {
       submitting = false;

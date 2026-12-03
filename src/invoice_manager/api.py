@@ -8,11 +8,15 @@ import os
 from pathlib import Path, PureWindowsPath
 import secrets
 import stat
+from tempfile import SpooledTemporaryFile
+from time import monotonic
 from uuid import uuid4
 
-from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import UploadFile
+from starlette.requests import ClientDisconnect
 
 from .batches import BatchService
 from .config import AppConfig, initialize_root, preview_root
@@ -53,11 +57,11 @@ def _safe_bytes(config: AppConfig, relative: Path, expected_digest: str) -> byte
     try:
         directory_chain(path.parent)
         entry = path.lstat()
-    except OSError as error:
+        if is_reparse_point(entry) or not stat.S_ISREG(entry.st_mode):
+            raise HTTPException(404, "Registered original is not a regular file")
+        raw = path.read_bytes()
+    except (OSError, ValueError) as error:
         raise HTTPException(404, "Registered original is unavailable") from error
-    if is_reparse_point(entry) or not stat.S_ISREG(entry.st_mode):
-        raise HTTPException(404, "Registered original is not a regular file")
-    raw = path.read_bytes()
     if sha256(raw).hexdigest() != expected_digest:
         raise HTTPException(409, "Registered original content has changed")
     return raw
@@ -67,56 +71,78 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     config_path = Path(config_file) if config_file is not None else default_config_path()
     app_token = secrets.token_urlsafe(32)
     previews = {}
-    state = {"config": None, "repository": None, "ingestor": None, "monitor": None, "batches": None, "lock_context": None, "started": False}
+    batch_previews = {}
+    state = dict.fromkeys(("config", "repository", "ingestor", "monitor", "batches", "lock_context"))
 
-    def activate(config: AppConfig, *, initializing: bool = False):
-        old_config = state.get("config")
-        same_root = old_config is not None and old_config.root_dir == config.root_dir
-        if same_root:
-            return
-        if not initializing and (not config.root_dir.is_dir() or not config.db_path.is_file()):
-            raise HTTPException(409, "Configured invoice directory or ledger is unavailable; choose the directory and preview setup")
-        lock_context = state.get("lock_context") if same_root else ledger_lock(config)
-        acquired = not same_root
-        if acquired:
-            try:
-                lock_context.__enter__()
-            except LedgerInUseError as error:
-                raise HTTPException(409, "This invoice directory is already open in another instance.") from error
-        if not initializing:
-            try:
+    def acquire(config, *, create_parent=False):
+        context = ledger_lock(config, create_parent=create_parent)
+        try:
+            context.__enter__()
+        except LedgerInUseError as error:
+            raise HTTPException(409, "This invoice directory is already open in another instance.") from error
+        return context
+
+    def activate(config: AppConfig, *, setup=None):
+        old_config = state["config"]
+        if setup is not None and old_config and old_config.root_dir == config.root_dir:
+            root, preview = setup
+            initialized = initialize_root(root, preview.candidates, preview=preview)
+            for relative in initialized.selected_files:
+                state["ingestor"].ingest(config.root_dir / relative, "external")
+            state["monitor"].rescan()
+            config.save(config_path)
+            return len(initialized.selected_files)
+
+        lock_context = monitor = None
+
+        def lock_before_write(candidate):
+            nonlocal lock_context
+            lock_context = acquire(candidate, create_parent=True)
+
+        try:
+            selected_files = ()
+            if setup is not None:
+                root, preview = setup
+                initialized = initialize_root(root, preview.candidates, preview=preview, before_write=lock_before_write)
+                selected_files = initialized.selected_files
+            else:
+                if not config.root_dir.is_dir() or not config.db_path.is_file():
+                    raise HTTPException(409, "Configured invoice directory or ledger is unavailable; choose the directory and preview setup")
+                lock_context = acquire(config)
                 directory_chain(config.root_dir)
                 initialize_database(config.db_path)
-            except Exception as error:
-                if acquired:
-                    lock_context.__exit__(None, None, None)
-                raise HTTPException(409, f"Ledger validation failed: {error}") from error
-        monitor = None
-        try:
             repository = InvoiceRepository(config.db_path)
             ingestor = InvoiceIngestor(config, repository)
             monitor = DirectoryMonitor(ingestor, poll_interval=1)
             batches = BatchService(repository, config.root_dir, config.batches_dir)
-            # Recovery is a startup-only operation and is protected by the per-ledger runtime lock.
             batches.reconcile()
+            for relative in selected_files:
+                ingestor.ingest(config.root_dir / relative, "external")
             try:
                 monitor.rescan()
             except OSError:
-                pass
+                if setup is not None:
+                    raise
             monitor.start()
+            if setup is not None:
+                config.save(config_path)
         except Exception:
-            if monitor is not None:
-                monitor.stop()
-            if acquired:
-                lock_context.__exit__(None, None, None)
+            try:
+                if monitor is not None:
+                    monitor.stop()
+            finally:
+                if lock_context is not None:
+                    lock_context.__exit__(None, None, None)
             raise
-        old_monitor = state.get("monitor")
-        if old_monitor is not None and old_monitor is not monitor:
+
+        old_monitor, old_lock = state["monitor"], state["lock_context"]
+        if old_monitor is not None:
             old_monitor.stop()
-        old_lock = state.get("lock_context")
-        state.update(config=config, repository=repository, ingestor=ingestor, monitor=monitor, batches=batches, lock_context=lock_context, started=True)
-        if old_lock is not None and old_lock is not lock_context:
+        if old_lock is not None:
             old_lock.__exit__(None, None, None)
+        state.update(config=config, repository=repository, ingestor=ingestor, monitor=monitor, batches=batches, lock_context=lock_context, startup_error=None, startup_error_code=None)
+        batch_previews.clear()
+        return len(selected_files)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -146,7 +172,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     @app.middleware("http")
     async def guard_host(request: Request, call_next):
         host = (request.url.hostname or "").casefold()
-        if host not in {"127.0.0.1", "localhost", "::1", "testserver"}:
+        if host not in {"127.0.0.1", "localhost", "::1"} and not (
+            host == "testserver" and request.client and request.client.host == "testclient"
+        ):
             return Response("Untrusted Host", status_code=400)
         return await call_next(request)
 
@@ -248,22 +276,17 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         require_write(request, x_invoice_token)
         body = await request.json()
         preview_id = body.get("preview_id")
-        entry = previews.pop(preview_id, None)
+        entry = previews.pop(preview_id, None) if isinstance(preview_id, str) else None
         if entry is None:
             raise HTTPException(409, "Setup preview expired; preview again")
         root, preview = entry
         try:
-            initialized = initialize_root(root, preview.candidates, preview=preview)
-            activate(initialized.config, initializing=True)
-            for relative in initialized.selected_files:
-                state["ingestor"].ingest(initialized.config.root_dir / relative, "external")
-            state["monitor"].rescan()
-            initialized.config.save(config_path)
+            registered = activate(AppConfig(preview.root_dir), setup=(root, preview))
         except HTTPException:
             raise
         except Exception as error:
             raise HTTPException(422, f"Setup could not be completed safely: {error}") from error
-        return {"configured": True, "root_dir": str(initialized.config.root_dir), "registered": len(initialized.selected_files)}
+        return {"configured": True, "root_dir": str(preview.root_dir), "registered": registered}
 
     @app.get("/api/invoices")
     async def invoices(request: Request):
@@ -319,18 +342,59 @@ def create_app(config_file: Path | None = None) -> FastAPI:
             raise HTTPException(422, str(error)) from error
         return {"invoice": _invoice_json(result)}
 
+    async def read_upload(request: Request):
+        # Admit the entire bounded body before the multipart parser sees any bytes.
+        limit = MAX_FILE_BYTES + 64 * 1024
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                declared = int(length)
+                if declared < 0:
+                    raise ValueError
+            except ValueError as error:
+                raise HTTPException(400, "Invalid Content-Length") from error
+            if declared > limit:
+                raise HTTPException(413, "Upload body exceeds size limit")
+        with SpooledTemporaryFile(max_size=128 * 1024) as body:
+            try:
+                received = 0
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if received > limit:
+                        raise HTTPException(413, "Upload body exceeds size limit")
+                    if chunk:
+                        body.write(chunk)
+            except ClientDisconnect as error:
+                raise HTTPException(400, "Upload disconnected") from error
+            body.seek(0)
+
+            async def receive():
+                chunk = body.read(128 * 1024)
+                return {"type": "http.request", "body": chunk, "more_body": bool(chunk)}
+
+            admitted = Request(request.scope, receive)
+            try:
+                async with admitted.form(max_files=1, max_fields=0) as form:
+                    file = form.get("file")
+                    if not isinstance(file, UploadFile):
+                        raise HTTPException(422, "Choose one file")
+                    payload = await file.read(MAX_FILE_BYTES + 1)
+                    if len(payload) > MAX_FILE_BYTES:
+                        raise HTTPException(413, "Upload exceeds 20 MiB")
+                    return payload, file.filename
+            except ValueError as error:
+                raise HTTPException(400, "Invalid multipart upload") from error
+
     @app.post("/api/uploads", status_code=201)
-    async def upload(request: Request, file: UploadFile = File(...), x_invoice_token: str | None = Header(default=None)):
+    async def upload(request: Request, x_invoice_token: str | None = Header(default=None)):
         require_write(request, x_invoice_token)
         config = need_config()
-        payload = bytearray()
-        while chunk := await file.read(128 * 1024):
-            payload.extend(chunk)
-            if len(payload) > MAX_FILE_BYTES:
-                raise HTTPException(413, "Upload exceeds 20 MiB")
+        payload, filename = await read_upload(request)
+        if state["config"] is not config:
+            raise HTTPException(409, "Invoice directory changed during upload; retry")
         if not payload:
             raise HTTPException(422, "Empty upload")
-        basename = PureWindowsPath(file.filename or "").name
+        basename = PureWindowsPath(filename or "").name
         if basename in {"", ".", ".."} or Path(basename).suffix.casefold() not in {".pdf", ".jpg", ".jpeg", ".png"}:
             raise HTTPException(422, "Unsupported upload filename")
         staging = config.data_dir / ".upload-staging"
@@ -365,14 +429,11 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     def valid_ids(ids):
         if not isinstance(ids, list) or not ids or len(ids) > 500 or any(not isinstance(item, str) for item in ids):
             raise HTTPException(422, "Select one or more invoices")
-        return list(dict.fromkeys(ids))
+        if len(set(ids)) != len(ids):
+            raise HTTPException(422, "Invoice IDs must be unique")
+        return ids
 
-    @app.post("/api/batches/preview")
-    async def batch_preview(request: Request, x_invoice_token: str | None = Header(default=None)):
-        require_write(request, x_invoice_token)
-        config = need_config()
-        body = await request.json()
-        ids = valid_ids(body.get("invoice_ids"))
+    def batch_snapshot(config, ids):
         items, sources = [], []
         total = 0
         import pymupdf
@@ -394,6 +455,21 @@ def create_app(config_file: Path | None = None) -> FastAPI:
             sources.append({"invoice_id": invoice.id, "name": invoice.original_name, "page_count": pages, "requires_page_choice": pages > 1, "relative_path": invoice.relative_path.as_posix()})
         return {"items": items, "invoice_ids": ids, "sources": sources, "invoice_count": len(items), "page_count": sum(source["page_count"] for source in sources), "total_cents": total, "page_choices": ["all", "cancel"], "rotations": [0, 90, 180, 270]}
 
+    @app.post("/api/batches/preview")
+    async def batch_preview(request: Request, x_invoice_token: str | None = Header(default=None)):
+        require_write(request, x_invoice_token)
+        body = await request.json()
+        snapshot = batch_snapshot(need_config(), valid_ids(body.get("invoice_ids")))
+        now = monotonic()
+        for key, (expires, _) in list(batch_previews.items()):
+            if expires <= now:
+                del batch_previews[key]
+        if len(batch_previews) >= 64:
+            del batch_previews[next(iter(batch_previews))]
+        preview_id = uuid4().hex
+        batch_previews[preview_id] = (now + 5 * 60, snapshot)
+        return {"preview_id": preview_id, **snapshot}
+
     @app.get("/api/batches")
     async def list_batches():
         config = need_config()
@@ -404,23 +480,37 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     @app.post("/api/batches", status_code=201)
     async def generate_batch(request: Request, x_invoice_token: str | None = Header(default=None)):
         require_write(request, x_invoice_token)
-        config = need_config()
         body = await request.json()
+        config = need_config()
         ids = valid_ids(body.get("invoice_ids"))
+        preview_id = body.get("preview_id")
+        if not isinstance(preview_id, str) or not preview_id:
+            raise HTTPException(422, "A batch preview ID is required")
+        entry = batch_previews.pop(preview_id, None)
+        if not entry or entry[0] <= monotonic() or entry[1]["invoice_ids"] != ids:
+            raise HTTPException(409, "Batch preview expired, was already used, or selection changed; preview again")
+        try:
+            snapshot = batch_snapshot(config, ids)
+        except HTTPException as error:
+            raise HTTPException(409, "Invoice eligibility or original changed; preview again") from error
+        if snapshot != entry[1]:
+            raise HTTPException(409, "Invoice details changed; preview the batch again")
         choices_by_id, rotations_by_id = body.get("page_choices", {}), body.get("page_rotations", {})
         if not isinstance(choices_by_id, dict) or not isinstance(rotations_by_id, dict) or not set(choices_by_id).issubset(ids) or not set(rotations_by_id).issubset(ids):
             raise HTTPException(422, "Page decisions must reference selected invoice IDs")
         page_choices, page_rotations = {}, {}
-        for invoice_id in ids:
-            invoice = state["repository"].get(invoice_id)
-            if invoice is None:
-                raise HTTPException(404, "Invoice not found")
-            page_choices[str(config.root_dir / invoice.relative_path)] = choices_by_id.get(invoice_id)
+        for source in snapshot["sources"]:
+            invoice_id = source["invoice_id"]
+            path = str(config.root_dir / source["relative_path"])
+            choice = choices_by_id.get(invoice_id)
+            if choice not in (None, "all") or (source["requires_page_choice"] and choice != "all"):
+                raise HTTPException(422, "Include all pages of each multi-page invoice or cancel generation")
+            page_choices[path] = choice
             if invoice_id in rotations_by_id:
                 rotation = rotations_by_id[invoice_id]
-                if isinstance(rotation, bool) or rotation not in {0, 90, 180, 270}:
+                if type(rotation) is not int or rotation not in (0, 90, 180, 270):
                     raise HTTPException(422, "Rotation must be 0, 90, 180, or 270 degrees")
-                page_rotations[str(config.root_dir / invoice.relative_path)] = rotation
+                page_rotations[path] = rotation
         try:
             batch = state["batches"].generate(ids, page_choices, body.get("request_id"), page_rotations)
         except KeyError as error:

@@ -62,7 +62,8 @@ def test_setup_upload_review_preview_batch_download_and_confirm(tmp_path):
     assert client.get(f"/api/invoices/{invoice['id']}/events").json()["items"]
     assert client.get("/api/invoices?sort=amount_cents").status_code == 200
     assert client.get("/api/invoices?min_cents=not-cents").status_code == 422
-    batch = client.post("/api/batches", headers=headers, json={"invoice_ids":[invoice["id"]],"request_id":"testbatch_1","page_choices":{},"page_rotations":{}})
+    batch_preview = client.post("/api/batches/preview", headers=headers, json={"invoice_ids":[invoice["id"]]}).json()
+    batch = client.post("/api/batches", headers=headers, json={"preview_id":batch_preview["preview_id"],"invoice_ids":[invoice["id"]],"request_id":"testbatch_1","page_choices":{},"page_rotations":{}})
     assert batch.status_code == 201, batch.text
     assert batch.json()["total_cents"] == 1234
     pdf = client.get(f"/api/batches/testbatch_1/pdf")
@@ -104,9 +105,10 @@ def test_batch_requires_explicit_mult_page_include_all_and_rotation(tmp_path):
     assert preview.status_code == 200
     assert preview.json()["total_cents"] == 1234
     assert preview.json()["sources"][0]["page_count"] == 2
-    rejected = client.post("/api/batches", headers=headers, json={"invoice_ids":[invoice_id],"request_id":"needschoice","page_choices":{},"page_rotations":{}})
+    rejected = client.post("/api/batches", headers=headers, json={"preview_id":preview.json()["preview_id"],"invoice_ids":[invoice_id],"request_id":"needschoice","page_choices":{},"page_rotations":{}})
     assert rejected.status_code == 422
-    made = client.post("/api/batches", headers=headers, json={"invoice_ids":[invoice_id],"request_id":"allpages","page_choices":{invoice_id:"all"},"page_rotations":{invoice_id:90}})
+    preview = client.post("/api/batches/preview", headers=headers, json={"invoice_ids":[invoice_id]})
+    made = client.post("/api/batches", headers=headers, json={"preview_id":preview.json()["preview_id"],"invoice_ids":[invoice_id],"request_id":"allpages","page_choices":{invoice_id:"all"},"page_rotations":{invoice_id:90}})
     assert made.status_code == 201, made.text
     assert client.get("/api/batches").json()["items"][0]["state"] == "generated"
 
