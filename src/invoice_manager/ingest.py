@@ -210,6 +210,13 @@ class InvoiceIngestor:
             else:
                 result = self.repository.register_file(original_name=name, relative_path=relative,
                     sha256=digest.hexdigest(), mime_type=mime, source=source, metadata=metadata)
+                if not result.created and result.invoice.relative_path != relative:
+                    current = self.config.root_dir / result.invoice.relative_path
+                    if not current.is_file():
+                        # The registered original was moved or renamed inside the root;
+                        # keep tracking it at its new location instead of reporting it missing.
+                        result = RegistrationResult(
+                            self.repository.relocate(result.invoice.id, relative), False)
         return IngestResult(result.invoice, result.created, self.possible_duplicates(result.invoice))
 
     @staticmethod

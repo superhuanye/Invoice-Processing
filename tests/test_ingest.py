@@ -310,6 +310,23 @@ def test_upload_stamps_a_colliding_filename(ledger, tmp_path):
     assert second_invoice.relative_path.parent == first_invoice.relative_path.parent
 
 
+def test_rescan_follows_a_moved_original(ledger):
+    config, repo = ledger
+    (config.data_dir / "分类规则.json").write_text("{}", encoding="utf-8")
+    source = config.root_dir / "invoice.pdf"
+    source.write_bytes(pdf("Seller: Moved Ltd"))
+    intake = service(ledger, settle_seconds=0)
+    intake.rescan()
+    invoice = repo.list()[0]
+    target = config.root_dir / "苹果礼品卡" / "invoice.pdf"
+    target.parent.mkdir()
+    source.replace(target)
+    scan = intake.rescan()
+    assert not scan.issues
+    assert repo.get(invoice.id).relative_path == target.relative_to(config.root_dir)
+    assert (config.root_dir / repo.get(invoice.id).relative_path).is_file()
+
+
 def test_reupload_restores_a_missing_original(ledger, tmp_path):
     config, _ = ledger
     (config.data_dir / "分类规则.json").write_text("{}", encoding="utf-8")
