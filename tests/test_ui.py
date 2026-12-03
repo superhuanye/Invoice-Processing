@@ -13,5 +13,12 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     for label in ("预览文件", "确认全部并初始化", "搜索", "预览批次", "生成 PDF", "打开所选批次 PDF", "确认已报销"):
         assert label in html
     assert "/static/app.js" in html and "/static/app.css" in html
+    script = client.get("/static/app.js").text
+    css = client.get("/static/app.css").text
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/app.css").status_code == 200
+    assert 'id="pending-batch-detail"' in html
+    assert "new Option((x.invoice_numbers" not in script
+    assert "x.id.slice(0,8)" in script
+    assert "position:sticky" not in css
+    assert ".pending-batch-detail" in css
