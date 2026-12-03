@@ -351,3 +351,54 @@ def test_reconcile_rechecks_row_after_concurrent_terminal_completion(tmp_path, m
     result = service.reconcile()
     assert "reconcile-race" not in result["failed"]
     assert batch_rows(repo)[0][6] == "confirmed"
+
+
+def test_same_request_retry_waits_for_post_commit_validation(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "retry-window.pdf")
+    digest_read, release = Event(), Event()
+    original_digest = service._file_digest
+    calls = 0
+    def pause_post_commit_digest(path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            digest_read.set()
+            assert release.wait(5)
+        return original_digest(path)
+    monkeypatch.setattr(service, "_file_digest", pause_post_commit_digest)
+    generated = []
+    first = Thread(target=lambda: generated.append(service.generate([invoice.id], {}, "retry-window")))
+    first.start()
+    assert digest_read.wait(5)
+    retries = []
+    second = Thread(target=lambda: retries.append(service.generate([], {}, "retry-window")))
+    second.start()
+    second.join(0.1)
+    assert second.is_alive()
+    release.set()
+    first.join(5); second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert generated[0].state == retries[0].state == "generated"
+
+
+def test_post_commit_permission_error_compensates_and_audits(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "permission-race.pdf")
+    original_digest = service._file_digest
+    calls = 0
+    def fail_post_commit_read(path):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise PermissionError("file temporarily unavailable")
+        return original_digest(path)
+    monkeypatch.setattr(service, "_file_digest", fail_post_commit_read)
+    with pytest.raises(ValueError, match="artifact"):
+        service.generate([invoice.id], {}, "permission-race")
+    assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
+    assert batch_rows(repo)[0][6] == "failed"
+    with sqlite3.connect(repo.db_path) as db:
+        actions = [row[0] for row in db.execute("SELECT action FROM events WHERE batch_id=?", ("permission-race",))]
+    assert "batch_generated" in actions
+    assert "batch_generation_compensated" in actions

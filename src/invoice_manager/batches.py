@@ -63,7 +63,9 @@ class BatchService:
     def generate(self, invoice_ids, page_choices, request_id: str, page_rotations=None) -> Batch:
         if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id):
             raise ValueError("request_id must contain 1-80 letters, digits, underscores, or hyphens")
-        existing = self._get_batch(request_id)
+        # Read retries under the same lock held through completion and post-commit verification.
+        with _batch_lock(request_id):
+            existing = self._get_batch(request_id)
         if existing:
             # A retry is observational: startup reconciliation, not an arbitrary request,
             # decides whether a generating row was abandoned by a prior process.
@@ -91,7 +93,7 @@ class BatchService:
         if final.exists():
             final = self.output_dir / f"batch-{request_id}-{uuid4().hex}.pdf"
         # Reserve a durable generating record and ordered membership before rendering.
-        with connect(self.repository.db_path) as db:
+        with _batch_lock(request_id), connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             existing_row = db.execute("SELECT * FROM batches WHERE id=?", (request_id,)).fetchone()
             if existing_row is not None:
@@ -204,14 +206,22 @@ class BatchService:
             completed = self._complete_locked(batch_id, page_count, artifact_digest)
             if completed:
                 batch = self._get_batch(batch_id)
-                current_digest = (self._file_digest(batch.output_path) if batch and batch.output_path.is_file() else None)
+                try:
+                    current_digest = (self._file_digest(batch.output_path)
+                                      if batch and batch.output_path.is_file() else None)
+                except OSError:
+                    # An unreadable path is not evidence of an intact published artifact.
+                    current_digest = None
                 if current_digest != artifact_digest:
+                    now = datetime.now(UTC).isoformat()
                     with connect(self.repository.db_path) as db:
                         db.execute("BEGIN IMMEDIATE")
                         changed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generated'", (batch_id,))
                         if changed.rowcount == 1:
-                            db.execute("UPDATE invoices SET state='reimbursable',updated_at=? WHERE id IN (SELECT invoice_id FROM batch_items WHERE batch_id=?) AND state='pending_reimbursement'", (datetime.now(UTC).isoformat(), batch_id))
+                            db.execute("UPDATE invoices SET state='reimbursable',updated_at=? WHERE id IN (SELECT invoice_id FROM batch_items WHERE batch_id=?) AND state='pending_reimbursement'", (now, batch_id))
                             db.execute("DELETE FROM batch_items WHERE batch_id=?", (batch_id,))
+                            db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,'success',?)",
+                                       (now, batch_id, "batch_generation_compensated", "post_commit_artifact_validation_failed"))
                     return False
             return completed
 
