@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
+from threading import RLock
 from uuid import uuid4
 
 import pymupdf
@@ -17,6 +18,14 @@ from .db import connect
 from .layout import render_batch
 from .models import Invoice, InvoiceState
 from .repository import InvoiceRepository
+
+
+_BATCH_LOCKS: dict[str, RLock] = {}
+_BATCH_LOCKS_GUARD = RLock()
+
+def _batch_lock(batch_id: str) -> RLock:
+    with _BATCH_LOCKS_GUARD:
+        return _BATCH_LOCKS.setdefault(batch_id, RLock())
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,11 +121,22 @@ class BatchService:
             temporary.unlink()
             render_batch(invoices, temporary, page_choices=page_choices,
                          page_rotations=page_rotations, source_root=self.source_root)
-            with pymupdf.open(temporary) as pdf:
+            # Snapshot once: validation and identity refer to identical immutable bytes.
+            validated_bytes = temporary.read_bytes()
+            artifact_digest = hashlib.sha256(validated_bytes).hexdigest()
+            with pymupdf.open(stream=validated_bytes, filetype="pdf") as pdf:
                 if pdf.page_count < 1:
                     raise ValueError("Generated PDF contains no pages")
                 page_count = pdf.page_count
-            artifact_digest = self._file_digest(temporary)
+            # Publish a staging file reconstructed from that snapshot, not mutable renderer output.
+            stage_handle, stage_name = tempfile.mkstemp(prefix=f".{request_id}.prepared.", suffix=".pdf", dir=self.output_dir)
+            with os.fdopen(stage_handle, "wb") as stage:
+                stage.write(validated_bytes)
+                stage.flush()
+                os.fsync(stage.fileno())
+            stage_path = Path(stage_name)
+            temporary.unlink(missing_ok=True)
+            temporary = stage_path
             # Commit the validated artifact identity before making it visible at its final path.
             with connect(self.repository.db_path) as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -178,6 +198,24 @@ class BatchService:
         return digest.hexdigest()
 
     def _complete(self, batch_id: str, page_count: int, artifact_digest: str) -> bool:
+        # Serialize application-owned completion/confirmation per batch. External arbitrary
+        # same-user rewrites remain outside this lock's authority.
+        with _batch_lock(batch_id):
+            completed = self._complete_locked(batch_id, page_count, artifact_digest)
+            if completed:
+                batch = self._get_batch(batch_id)
+                current_digest = (self._file_digest(batch.output_path) if batch and batch.output_path.is_file() else None)
+                if current_digest != artifact_digest:
+                    with connect(self.repository.db_path) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        changed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generated'", (batch_id,))
+                        if changed.rowcount == 1:
+                            db.execute("UPDATE invoices SET state='reimbursable',updated_at=? WHERE id IN (SELECT invoice_id FROM batch_items WHERE batch_id=?) AND state='pending_reimbursement'", (datetime.now(UTC).isoformat(), batch_id))
+                            db.execute("DELETE FROM batch_items WHERE batch_id=?", (batch_id,))
+                    return False
+            return completed
+
+    def _complete_locked(self, batch_id: str, page_count: int, artifact_digest: str) -> bool:
         now = datetime.now(UTC).isoformat()
         with connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -203,6 +241,10 @@ class BatchService:
             return True
 
     def confirm(self, batch_id: str) -> Batch:
+        with _batch_lock(batch_id):
+            return self._confirm_locked(batch_id)
+
+    def _confirm_locked(self, batch_id: str) -> Batch:
         now = datetime.now(UTC).isoformat()
         with connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -242,7 +284,11 @@ class BatchService:
                     if self._complete(batch_id, page_count, artifact_digest):
                         recovered.append(batch_id)
                     else:
-                        failed.append(batch_id)
+                        current = self._get_batch(batch_id)
+                        if current is not None and current.state in {"generated", "confirmed"}:
+                            recovered.append(batch_id)
+                        else:
+                            failed.append(batch_id)
                     continue
                 except Exception:
                     pass

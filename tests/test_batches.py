@@ -290,3 +290,64 @@ def test_generation_rechecks_published_identity_inside_completion(tmp_path, monk
         service.generate([invoice.id], {}, "complete-race")
     assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
     assert batch_rows(repo)[0][6] != "generated"
+
+
+def test_generation_uses_one_temp_snapshot_for_validation_and_hash(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "temp-race.pdf")
+    decoy = pymupdf.open(); decoy.new_page(); decoy.new_page()
+    replacement = decoy.tobytes(); decoy.close()
+    original_digest = service._file_digest
+    def replace_before_temp_hash(path):
+        if path.suffix == ".pdf" and path.name.startswith("."):
+            Path(path).write_bytes(replacement)
+        return original_digest(path)
+    monkeypatch.setattr(service, "_file_digest", replace_before_temp_hash)
+    batch = service.generate([invoice.id], {}, "temp-race")
+    with pymupdf.open(batch.output_path) as pdf:
+        assert pdf.page_count == 1
+    assert batch.state == "generated"
+
+
+def test_generation_compensates_when_final_path_changes_after_digest_read(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "commit-window.pdf")
+    decoy = pymupdf.open(); decoy.new_page(); decoy.new_page()
+    replacement = decoy.tobytes(); decoy.close()
+    original_digest = service._file_digest
+    output = service.output_dir / "batch-commit-window.pdf"
+    injected = False
+    def replace_after_identity_read(path):
+        nonlocal injected
+        digest = original_digest(path)
+        if Path(path) == output and not injected:
+            injected = True
+            output.write_bytes(replacement)
+        return digest
+    monkeypatch.setattr(service, "_file_digest", replace_after_identity_read)
+    with pytest.raises(ValueError, match="artifact"):
+        service.generate([invoice.id], {}, "commit-window")
+    assert batch_rows(repo)[0][6] != "generated"
+    assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
+
+
+def test_reconcile_rechecks_row_after_concurrent_terminal_completion(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "reconcile-race.pdf")
+    output = service.output_dir / "batch-reconcile-race.pdf"
+    _write_pdf(output)
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute("INSERT INTO batches(id,created_at,output_path,invoice_count,total_cents,state) VALUES(?,?,?,?,?,?)",
+                   ("reconcile-race", "now", str(output), 1, 123, "generating"))
+        db.execute("INSERT INTO batch_items(batch_id,invoice_id,position,state) VALUES(?,?,?,?)",
+                   ("reconcile-race", invoice.id, 0, "generating"))
+        db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,?,?)",
+                   ("now", "reconcile-race", "batch_artifact_prepared", "success", sha256(output.read_bytes()).hexdigest()))
+    def concurrently_confirmed(batch_id, page_count, artifact_digest):
+        with sqlite3.connect(repo.db_path) as db:
+            db.execute("UPDATE batches SET state='confirmed' WHERE id=?", (batch_id,))
+        return False
+    monkeypatch.setattr(service, "_complete", concurrently_confirmed)
+    result = service.reconcile()
+    assert "reconcile-race" not in result["failed"]
+    assert batch_rows(repo)[0][6] == "confirmed"
