@@ -420,6 +420,20 @@
         item.tax_cents != null ? item.tax_cents : candidate.tax_cents,
       );
       $("meta-notes").value = item.notes || "";
+      const reimbursed = item.state === "reimbursed";
+      for (const field of [
+        "meta-number",
+        "meta-date",
+        "meta-seller",
+        "meta-amount",
+        "meta-tax",
+      ]) {
+        $(field).disabled = reimbursed;
+      }
+      $("metadata-form").dataset.state = item.state;
+      $("save-metadata").textContent = reimbursed
+        ? "保存备注"
+        : "保存并标记可报销";
       const events = (await api("/api/invoices/" + id + "/events")).items;
       $("event-list").replaceChildren(
         ...events.map((ev) => {
@@ -451,20 +465,26 @@
   );
   $("metadata-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const amount = dollars($("meta-amount").value),
-      tax = dollars($("meta-tax").value);
-    if (Number.isNaN(amount) || Number.isNaN(tax)) {
-      toast("金额格式不正确");
-      return;
+    const reimbursed = $("metadata-form").dataset.state === "reimbursed";
+    let body;
+    if (reimbursed) {
+      body = { notes: $("meta-notes").value };
+    } else {
+      const amount = dollars($("meta-amount").value),
+        tax = dollars($("meta-tax").value);
+      if (Number.isNaN(amount) || Number.isNaN(tax)) {
+        toast("金额格式不正确");
+        return;
+      }
+      body = {
+        invoice_number: $("meta-number").value,
+        issue_date: $("meta-date").value,
+        seller: $("meta-seller").value,
+        amount_cents: amount,
+        tax_cents: tax,
+        notes: $("meta-notes").value,
+      };
     }
-    const body = {
-      invoice_number: $("meta-number").value,
-      issue_date: $("meta-date").value,
-      seller: $("meta-seller").value,
-      amount_cents: amount,
-      tax_cents: tax,
-      notes: $("meta-notes").value,
-    };
     try {
       await api("/api/invoices/" + $("metadata-id").value, {
         method: "PATCH",
@@ -472,7 +492,7 @@
         body: JSON.stringify(body),
       });
       $("invoice-dialog").close();
-      toast("核对信息已保存并留痕");
+      toast(reimbursed ? "备注已保存" : "核对信息已保存并留痕");
       await refresh();
     } catch (err) {
       toast(err.message);

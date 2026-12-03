@@ -12,6 +12,7 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     html = response.text
     assert "<title>电子发票台账</title>" in html
     assert "<th>备注</th>" in html
+    assert 'id="save-metadata"' in html
     for selector in ("setup-panel", "setup-preview", "confirm-setup", "invoice-list", "refresh-status", "scan-now", "batch-preview", "generate-batch", "batch-pdf", "confirm-batch"):
         assert f'id="{selector}"' in html
     for label in ("预览文件", "确认全部并初始化", "搜索", "预览批次", "生成 PDF", "打开所选批次 PDF", "确认已报销"):
@@ -29,3 +30,4 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     assert 'class="invoice-notes"' in script
     assert "item.notes" in script
     assert ".invoice-notes" in css
+    assert "保存备注" in script

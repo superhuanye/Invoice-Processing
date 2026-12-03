@@ -122,6 +122,29 @@ class InvoiceRepository:
             self._add_event(connection, invoice_id, "confirm_metadata", now)
             return _invoice(row)
 
+    def update_notes(self, invoice_id: str, notes: str) -> Invoice:
+        """Change only the free-text note, including after reimbursement is confirmed."""
+        if not isinstance(notes, str) or len(notes) > 500:
+            raise ValueError("Notes must be text up to 500 characters")
+        now = datetime.now(UTC).isoformat()
+        with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            reserved = connection.execute(
+                "SELECT 1 FROM batch_items bi JOIN batches b ON b.id=bi.batch_id "
+                "WHERE bi.invoice_id=? AND b.state='generating' LIMIT 1",
+                (invoice_id,),
+            ).fetchone()
+            if reserved is not None:
+                raise ValueError("Invoice is reserved by a generating batch")
+            row = connection.execute(
+                "UPDATE invoices SET notes=?, updated_at=? WHERE id=? RETURNING *",
+                (notes, now, invoice_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(invoice_id)
+            self._add_event(connection, invoice_id, "update_notes", now)
+            return _invoice(row)
+
     @staticmethod
     def _add_event(connection: sqlite3.Connection, invoice_id: str, action: str, now: str) -> None:
         connection.execute(

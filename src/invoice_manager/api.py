@@ -349,6 +349,26 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         allowed = set(InvoiceMetadata.__dataclass_fields__)
         if not set(body).issubset(allowed):
             raise HTTPException(422, "Unsupported metadata field")
+        repository = state["repository"]
+        invoice = repository.get(invoice_id) if repository is not None else None
+        if invoice is None:
+            raise HTTPException(404, "Invoice not found")
+        if invoice.state == InvoiceState.REIMBURSED:
+            # Once reimbursement is confirmed, only the free-text note may change.
+            current = asdict(invoice.metadata)
+            for field, value in body.items():
+                if field != "notes" and current.get(field) != value:
+                    raise HTTPException(409, "Only notes can be changed after reimbursement")
+            notes = body.get("notes", invoice.metadata.notes or "")
+            if not isinstance(notes, str) or len(notes) > 500:
+                raise HTTPException(422, "Notes must be text up to 500 characters")
+            try:
+                result = repository.update_notes(invoice_id, notes)
+            except KeyError as error:
+                raise HTTPException(404, "Invoice not found") from error
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+            return {"invoice": _invoice_json(result)}
         try:
             result = state["ingestor"].confirm_metadata(invoice_id, InvoiceMetadata(**body))
         except KeyError as error:

@@ -86,6 +86,15 @@ def test_setup_upload_review_preview_batch_download_and_confirm(tmp_path):
     sheet = load_workbook(BytesIO(workbook.content), data_only=False).active
     assert sheet["A3"].value == "00000999" and sheet["A3"].data_type == "s" and sheet["A3"].number_format == "@"
     assert sheet["J3"].value == "'=1+1" and sheet["J3"].data_type == "s"
+    notes_only = client.patch(f"/api/invoices/{invoice['id']}", headers=headers, json={"notes": "已报销后可修改备注"})
+    assert notes_only.status_code == 200
+    assert notes_only.json()["invoice"]["notes"] == "已报销后可修改备注"
+    assert notes_only.json()["invoice"]["state"] == "reimbursed"
+    assert client.patch(f"/api/invoices/{invoice['id']}", headers=headers, json={"seller": "Changed Ltd"}).status_code == 409
+    unchanged = client.get(f"/api/invoices/{invoice['id']}").json()["invoice"]
+    assert unchanged["seller"] == "Example Ltd"
+    assert unchanged["amount_cents"] == 1234
+    assert unchanged["notes"] == "已报销后可修改备注"
 
 
 def test_writes_reject_cross_origin_and_untrusted_host(tmp_path):
