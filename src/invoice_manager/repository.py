@@ -99,6 +99,14 @@ class InvoiceRepository:
             raise ValueError("Tax must be an integer number of cents")
         now = datetime.now(UTC).isoformat()
         with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            reserved = connection.execute(
+                "SELECT 1 FROM batch_items bi JOIN batches b ON b.id=bi.batch_id "
+                "WHERE bi.invoice_id=? AND b.state='generating' LIMIT 1",
+                (invoice_id,),
+            ).fetchone()
+            if reserved is not None:
+                raise ValueError("Invoice metadata is reserved by a generating batch")
             row = connection.execute(
                 """UPDATE invoices SET invoice_number = :invoice_number, issue_date = :issue_date,
                     seller = :seller, amount_cents = :amount_cents, tax_cents = :tax_cents,

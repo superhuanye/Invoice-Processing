@@ -1,13 +1,14 @@
-from pathlib import Path
+from hashlib import sha256
 import sqlite3
+from threading import Event, Thread
 
 import pymupdf
 import pytest
 
+from invoice_manager.batches import BatchService
 from invoice_manager.config import AppConfig
 from invoice_manager.models import InvoiceMetadata, InvoiceState
 from invoice_manager.repository import InvoiceRepository
-from invoice_manager.batches import BatchService
 
 
 def make_service(tmp_path):
@@ -28,9 +29,8 @@ def add_invoice(repo, root, name, amount=123):
     data = doc.tobytes()
     doc.close()
     path.write_bytes(data)
-    import hashlib
     result = repo.register_file(original_name=name, relative_path=path.relative_to(root),
-                                sha256=hashlib.sha256(data).hexdigest(), mime_type="application/pdf", source="test")
+                                sha256=sha256(data).hexdigest(), mime_type="application/pdf", source="test")
     invoice = repo.confirm_metadata(result.invoice.id, InvoiceMetadata("N-"+name, "2026-01-01", "Seller", amount))
     return invoice
 
@@ -101,7 +101,11 @@ def test_reconcile_publishes_existing_output_with_generating_row(tmp_path):
                    ("recoverable", "now", str(service.output_dir / "batch-recoverable.pdf"), 1, 123, "generating"))
         db.execute("INSERT INTO batch_items(batch_id,invoice_id,position,state) VALUES(?,?,?,?)",
                    ("recoverable", invoice.id, 0, "generating"))
-    doc = pymupdf.open(); doc.new_page(); doc.save(service.output_dir / "batch-recoverable.pdf"); doc.close()
+    output = service.output_dir / "batch-recoverable.pdf"
+    doc = pymupdf.open(); doc.new_page(); doc.save(output); doc.close()
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,?,?)",
+                   ("now", "recoverable", "batch_artifact_prepared", "success", sha256(output.read_bytes()).hexdigest()))
     service.reconcile()
     assert batch_rows(repo)[0][6] == "generated"
     assert repo.get(invoice.id).state == InvoiceState.PENDING_REIMBURSEMENT
@@ -121,3 +125,92 @@ def test_unique_outputs_and_multi_page_choice(tmp_path):
     batch1 = service.generate([invoice.id], {path: "all"}, "multi-all")
     assert batch1.page_count == 1
     assert batch1.output_path.exists()
+
+
+def _write_pdf(target, label="generated"):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((30, 30), label)
+    doc.save(target)
+    doc.close()
+
+
+def test_reconcile_rejects_different_valid_pdf_at_reserved_path(tmp_path):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "identity.pdf")
+    path = service.output_dir / "batch-identity.pdf"
+    _write_pdf(path, "unrelated artifact")
+    expected_digest = sha256(b"different expected bytes").hexdigest()
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute("INSERT INTO batches(id,created_at,output_path,invoice_count,total_cents,state) VALUES(?,?,?,?,?,?)",
+                   ("identity", "now", str(path), 1, 123, "generating"))
+        db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,?,?)",
+                   ("now", "identity", "batch_artifact_prepared", "success", expected_digest))
+        db.execute("INSERT INTO batch_items(batch_id,invoice_id,position,state) VALUES(?,?,?,?)",
+                   ("identity", invoice.id, 0, "generating"))
+    result = service.reconcile()
+    assert "identity" in result["failed"]
+    assert batch_rows(repo)[0][6] == "failed"
+    assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
+
+
+def _start_blocked_render(monkeypatch, service):
+    entered, release = Event(), Event()
+    calls = []
+    def render(items, target, **kwargs):
+        calls.append(target)
+        entered.set()
+        assert release.wait(5)
+        _write_pdf(target)
+        return sum(item.metadata.amount_cents for item in items)
+    monkeypatch.setattr("invoice_manager.batches.render_batch", render)
+    return entered, release, calls
+
+
+def test_same_request_retry_does_not_reconcile_live_render(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "retry.pdf")
+    entered, release, calls = _start_blocked_render(monkeypatch, service)
+    outcome = []
+    worker = Thread(target=lambda: outcome.append(service.generate([invoice.id], {}, "live-request")))
+    worker.start()
+    assert entered.wait(5)
+    retry = service.generate([invoice.id], {}, "live-request")
+    assert retry.state == "generating"
+    assert len(calls) == 1
+    release.set(); worker.join(5)
+    assert not worker.is_alive()
+    assert outcome[0].state == "generated"
+
+
+def test_overlapping_invoice_reservation_blocks_second_pdf(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "overlap.pdf")
+    entered, release, calls = _start_blocked_render(monkeypatch, service)
+    outcome = []
+    worker = Thread(target=lambda: outcome.append(service.generate([invoice.id], {}, "first-request")))
+    worker.start()
+    assert entered.wait(5)
+    with pytest.raises(ValueError, match="reserved"):
+        service.generate([invoice.id], {}, "second-request")
+    assert len(calls) == 1
+    release.set(); worker.join(5)
+    assert not worker.is_alive()
+    assert outcome[0].state == "generated"
+    assert len(list(service.output_dir.glob("batch-*.pdf"))) == 1
+
+
+def test_metadata_correction_is_blocked_while_rendering(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "freeze.pdf", 321)
+    entered, release, _ = _start_blocked_render(monkeypatch, service)
+    outcome = []
+    worker = Thread(target=lambda: outcome.append(service.generate([invoice.id], {}, "metadata-request")))
+    worker.start()
+    assert entered.wait(5)
+    with pytest.raises(ValueError, match="reserved"):
+        repo.confirm_metadata(invoice.id, InvoiceMetadata("corrected", "2026-01-02", "Seller", 999))
+    release.set(); worker.join(5)
+    assert not worker.is_alive()
+    assert outcome[0].total_cents == 321
+    assert repo.get(invoice.id).metadata.amount_cents == 321

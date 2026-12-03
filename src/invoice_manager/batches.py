@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -55,10 +56,9 @@ class BatchService:
             raise ValueError("request_id must contain 1-80 letters, digits, underscores, or hyphens")
         existing = self._get_batch(request_id)
         if existing:
-            if existing.state == "generating":
-                self.reconcile()
-                existing = self._get_batch(request_id)
-            if existing and existing.state in {"generated", "confirmed"}:
+            # A retry is observational: startup reconciliation, not an arbitrary request,
+            # decides whether a generating row was abandoned by a prior process.
+            if existing.state in {"generating", "generated", "confirmed"}:
                 return existing
             raise ValueError(f"Batch request is already in state {existing.state}")
         ids = list(dict.fromkeys(invoice_ids))
@@ -84,12 +84,21 @@ class BatchService:
         # Reserve a durable generating record and ordered membership before rendering.
         with connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT 1 FROM batches WHERE id=?", (request_id,)).fetchone():
-                raise ValueError("Batch request id already exists")
+            existing_row = db.execute("SELECT * FROM batches WHERE id=?", (request_id,)).fetchone()
+            if existing_row is not None:
+                if existing_row["state"] in {"generating", "generated", "confirmed"}:
+                    return self._record(existing_row)
+                raise ValueError(f"Batch request is already in state {existing_row['state']}")
             for item in invoices:
-                current = db.execute("SELECT state,amount_cents,invoice_number,issue_date,seller FROM invoices WHERE id=?", (item.id,)).fetchone()
-                if current is None or current[0] != InvoiceState.REIMBURSABLE or current[1] is None or not all(current[i] for i in (2,3,4)):
-                    raise ValueError(f"Invoice {item.id} is no longer eligible")
+                current = db.execute("SELECT state,invoice_number,issue_date,seller,amount_cents,tax_cents,recognition_source,notes FROM invoices WHERE id=?", (item.id,)).fetchone()
+                meta = item.metadata
+                snapshot = (meta.invoice_number, meta.issue_date, meta.seller, meta.amount_cents,
+                            meta.tax_cents, meta.recognition_source, meta.notes)
+                if current is None or current[0] != InvoiceState.REIMBURSABLE or tuple(current[1:]) != snapshot:
+                    raise ValueError(f"Invoice {item.id} is no longer eligible or its metadata changed")
+                reserved = db.execute("SELECT 1 FROM batch_items bi JOIN batches b ON b.id=bi.batch_id WHERE bi.invoice_id=? AND b.state='generating' LIMIT 1", (item.id,)).fetchone()
+                if reserved:
+                    raise ValueError(f"Invoice {item.id} is already reserved by a generating batch")
             db.execute("INSERT INTO batches(id,created_at,output_path,invoice_count,total_cents,state) VALUES(?,?,?,?,?, 'generating')",
                        (request_id, now, str(final), len(invoices), total))
             db.executemany("INSERT INTO batch_items(batch_id,invoice_id,position,state) VALUES(?,?,?,'generating')",
@@ -107,6 +116,15 @@ class BatchService:
                 if pdf.page_count < 1:
                     raise ValueError("Generated PDF contains no pages")
                 page_count = pdf.page_count
+            artifact_digest = self._file_digest(temporary)
+            # Commit the validated artifact identity before making it visible at its final path.
+            with connect(self.repository.db_path) as db:
+                db.execute("BEGIN IMMEDIATE")
+                changed = db.execute("SELECT 1 FROM batches WHERE id=? AND state='generating'", (request_id,)).fetchone()
+                if changed is None:
+                    raise ValueError("Batch reservation is no longer generating")
+                db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,'success',?)",
+                           (datetime.now(UTC).isoformat(), request_id, "batch_artifact_prepared", artifact_digest))
             # Hard-link publication is atomic and refuses to overwrite an existing output.
             try:
                 os.link(temporary, final)
@@ -125,12 +143,22 @@ class BatchService:
             row = self._get_batch(request_id)
             if row and (not row.output_path.exists()):
                 with connect(self.repository.db_path) as db:
-                    db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (request_id,))
-                    db.execute("DELETE FROM batch_items WHERE batch_id=?", (request_id,))
+                    db.execute("BEGIN IMMEDIATE")
+                    failed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (request_id,))
+                    if failed.rowcount == 1:
+                        db.execute("DELETE FROM batch_items WHERE batch_id=?", (request_id,))
             raise
         batch = self._get_batch(request_id)
         assert batch is not None
         return batch
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def _complete(self, batch_id: str, page_count: int) -> None:
         now = datetime.now(UTC).isoformat()
@@ -139,6 +167,10 @@ class BatchService:
             batch = db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
             if batch is None or batch["state"] != "generating":
                 return
+            identity = db.execute("SELECT details FROM events WHERE batch_id=? AND action='batch_artifact_prepared' AND result='success' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
+            output = Path(batch["output_path"]) if batch["output_path"] else None
+            if identity is None or output is None or not output.is_file() or self._file_digest(output) != identity[0]:
+                raise ValueError("Published PDF does not match its committed validated artifact identity")
             members = db.execute("SELECT invoice_id FROM batch_items WHERE batch_id=? ORDER BY position", (batch_id,)).fetchall()
             for member in members:
                 updated = db.execute("UPDATE invoices SET state='pending_reimbursement',updated_at=? WHERE id=? AND state='reimbursable'", (now, member[0]))
@@ -190,9 +222,10 @@ class BatchService:
                     pass
             with connect(self.repository.db_path) as db:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (batch_id,))
-                db.execute("DELETE FROM batch_items WHERE batch_id=?", (batch_id,))
-            failed.append(batch_id)
+                changed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (batch_id,))
+                if changed.rowcount == 1:
+                    db.execute("DELETE FROM batch_items WHERE batch_id=?", (batch_id,))
+                    failed.append(batch_id)
         with connect(self.repository.db_path) as db:
             tracked = {str(Path(row[0]).resolve()) for row in db.execute("SELECT output_path FROM batches WHERE output_path IS NOT NULL")}
         orphans = [str(path) for path in self.output_dir.glob("batch-*.pdf") if str(path.resolve()) not in tracked]
