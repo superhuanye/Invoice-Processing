@@ -141,6 +141,34 @@ def test_internally_sideways_voucher_text_is_rotated_clockwise_to_readable(tmp_p
         assert len(page.get_images(full=True)) == 0
 
 
+def test_positive_vertical_glyphs_rotate_to_rightward_text(tmp_path):
+    source = make_pdf(tmp_path / 'vertical-down.pdf', 'VERTICAL-DOWN', content_rotation=270)
+    target = tmp_path / 'vertical-down-output.pdf'
+    with pymupdf.open(source) as document:
+        source_lines = [line for block in document[0].get_text('dict')['blocks'] if 'lines' in block
+                        for line in block['lines'] if any('VERTICAL-DOWN' in span['text'] for span in line['spans'])]
+        assert source_lines and source_lines[0]['dir'] == pytest.approx((0, 1))
+    render_batch([Item(source)], target)
+    with pymupdf.open(target) as document:
+        lines = [line for block in document[0].get_text('dict')['blocks'] if 'lines' in block
+                 for line in block['lines'] if any('VERTICAL-DOWN' in span['text'] for span in line['spans'])]
+        assert lines and lines[0]['dir'] == pytest.approx((1, 0))
+
+
+def test_opposite_vertical_glyph_directions_require_explicit_choice(tmp_path):
+    source = tmp_path / 'mixed-directions.pdf'
+    doc = pymupdf.open()
+    page = doc.new_page(width=220, height=320)
+    page.insert_text((80, 100), 'READ-UP', fontsize=12, rotate=90)
+    page.insert_text((120, 220), 'READ-DOWN', fontsize=12, rotate=270)
+    doc.save(source)
+    doc.close()
+    target = tmp_path / 'must-not-exist.pdf'
+    with pytest.raises(ValueError, match='explicit page_rotations choice'):
+        render_batch([Item(source)], target)
+    assert not target.exists()
+
+
 def test_explicit_clockwise_override_preserves_pdf_vectors_and_embedded_image(tmp_path):
     source = tmp_path / 'orientation-choice.pdf'
     raster = make_image(tmp_path / 'embedded.jpg', orientation=1)

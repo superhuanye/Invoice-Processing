@@ -29,6 +29,17 @@ class BatchCancelled(ValueError):
     """The caller explicitly cancelled the batch after reviewing page choices."""
 
 
+class PageRotationChoiceRequired(ValueError):
+    """A source has vertical glyph directions that one rotation cannot align."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        super().__init__(
+            f'{path.name}: opposing vertical glyph directions cannot be normalized together; '
+            'provide an explicit page_rotations choice'
+        )
+
+
 def _item_path(item: object, source_root: Path | None) -> Path:
     is_ledger_relative = False
     path = item if isinstance(item, (str, os.PathLike)) else getattr(item, 'path', None)
@@ -110,11 +121,11 @@ def _open_pdf(path: Path) -> pymupdf.Document:
         raise ValueError(f'{path.name}: {detail} PDF ({error})') from error
 
 
-def _clockwise_normalization(page: pymupdf.Page) -> int:
-    """Rotate a portrait page only when its extractable glyphs are mostly vertical."""
+def _readable_text_rotation(page: pymupdf.Page, path: Path) -> int:
+    """Choose a PyMuPDF rotation that makes one-direction vertical text rightward."""
     if page.rect.width >= page.rect.height:
         return 0
-    horizontal, vertical = 0, 0
+    horizontal, vertical_up, vertical_down = 0, 0, 0
     try:
         for block in page.get_text('dict')['blocks']:
             for line in block.get('lines', ()):
@@ -123,10 +134,19 @@ def _clockwise_normalization(page: pymupdf.Page) -> int:
                 if abs(dx) > abs(dy):
                     horizontal += text_length
                 elif abs(dy) > abs(dx):
-                    vertical += text_length
+                    if dy < 0:
+                        vertical_up += text_length
+                    else:
+                        vertical_down += text_length
     except Exception:
         return 0
-    return 270 if vertical > horizontal else 0
+    vertical = vertical_up + vertical_down
+    if vertical <= horizontal:
+        return 0
+    if vertical_up and vertical_down:
+        raise PageRotationChoiceRequired(path)
+    # PyMuPDF rotate=270 maps (0,-1) to (1,0); rotate=90 maps (0,1) to (1,0).
+    return 270 if vertical_up else 90
 
 
 def _open_image(path: Path) -> pymupdf.Document:
@@ -207,7 +227,7 @@ def render_batch(
                 try:
                     page = source[index]
                     rotation = ((360 - rotation_override) % 360 if rotation_override is not None
-                                else _clockwise_normalization(page))
+                                else _readable_text_rotation(page, path))
                     output.show_pdf_page(_cell(slot), source, index, rotate=rotation,
                                          keep_proportion=True, overlay=True)
                 except Exception as error:
