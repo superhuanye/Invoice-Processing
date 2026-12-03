@@ -34,3 +34,5 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     assert ".invoice-notes" in css
     assert "保存备注" in script
     assert "total_cents" in script
+    assert "reveal-action" in script
+    assert "/reveal" in script

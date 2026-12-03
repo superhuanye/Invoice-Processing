@@ -6,6 +6,7 @@ from dataclasses import asdict
 from hashlib import sha256
 import os
 from pathlib import Path, PureWindowsPath
+import subprocess
 import secrets
 import stat
 from tempfile import SpooledTemporaryFile
@@ -55,6 +56,12 @@ def _invoice_json(invoice):
         "total_cents": _total_cents(invoice.metadata),
         "metadata": metadata, **metadata,
     }
+
+
+def _reveal_in_explorer(path: Path) -> None:
+    if os.name != "nt":
+        raise HTTPException(501, "Revealing a folder is only supported on Windows")
+    subprocess.Popen(["explorer", f"/select,{path}"], close_fds=True)
 
 
 def _safe_bytes(config: AppConfig, relative: Path, expected_digest: str) -> bytes:
@@ -359,6 +366,27 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         with connect(config.db_path) as db:
             rows = db.execute("SELECT occurred_at,action,result,details,batch_id FROM events WHERE invoice_id=? ORDER BY id DESC LIMIT 200", (invoice_id,)).fetchall()
         return {"items": [dict(row) for row in rows]}
+
+    @app.post("/api/invoices/{invoice_id}/reveal")
+    async def reveal_invoice(invoice_id: str, request: Request, x_invoice_token: str | None = Header(default=None)):
+        require_write(request, x_invoice_token)
+        config = need_config()
+        invoice = state["repository"].get(invoice_id)
+        if invoice is None:
+            raise HTTPException(404, "Invoice not found")
+        relative = invoice.relative_path
+        if relative.is_absolute() or ".." in relative.parts:
+            raise HTTPException(404, "Invoice file is unavailable")
+        path = config.root_dir / relative
+        try:
+            directory_chain(path.parent)
+            entry = path.lstat()
+            if is_reparse_point(entry) or not stat.S_ISREG(entry.st_mode):
+                raise ValueError("not a regular file")
+        except (OSError, ValueError) as error:
+            raise HTTPException(404, "Invoice file is unavailable") from error
+        _reveal_in_explorer(path)
+        return {"revealed": relative.as_posix()}
 
     @app.patch("/api/invoices/{invoice_id}")
     async def update_invoice(invoice_id: str, request: Request, x_invoice_token: str | None = Header(default=None)):

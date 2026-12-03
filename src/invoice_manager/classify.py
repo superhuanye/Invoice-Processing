@@ -62,4 +62,5 @@ def folder_for_seller(seller: str | None, data_dir: Path) -> str | None:
             safe = _safe_folder(folder)
             if safe:
                 return safe
-    return None
+    # No rule matched: create a folder named after the seller.
+    return _safe_folder(seller)

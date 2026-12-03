@@ -330,6 +330,19 @@ th:first-child {
   font-weight: 750;
   color: #26364b;
 }
+.invoice-link {
+  display: block;
+  border: 0;
+  background: none;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.invoice-link:hover {
+  text-decoration: underline;
+}
 .invoice-sub {
   font-size: 10px;
   color: #96a1b0;

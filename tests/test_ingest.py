@@ -272,13 +272,13 @@ def test_upload_is_classified_into_a_seller_folder(ledger, tmp_path):
     assert (config.root_dir / result.invoice.relative_path).is_file()
 
 
-def test_upload_without_matching_rule_stays_in_originals(ledger, tmp_path):
+def test_upload_without_matching_rule_uses_seller_folder(ledger, tmp_path):
     config, _ = ledger
     (config.data_dir / "分类规则.json").write_text("{}", encoding="utf-8")
     staged = tmp_path / "plain.pdf"
     staged.write_bytes(pdf("Seller: Plain Ltd"))
     result = service(ledger, settle_seconds=0).ingest(staged, "upload")
-    assert result.invoice.relative_path.parts[0] == config.originals_dir.name
+    assert result.invoice.relative_path.parts[0] == "Plain Ltd"
 
 
 def test_relocate_updates_ledger_path_for_a_moved_original(ledger, tmp_path):

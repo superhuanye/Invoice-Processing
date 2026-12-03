@@ -98,6 +98,21 @@ def test_setup_upload_review_preview_batch_download_and_confirm(tmp_path):
     assert unchanged["notes"] == "已报销后可修改备注"
 
 
+def test_reveal_opens_the_invoice_folder(tmp_path, monkeypatch):
+    from invoice_manager import api as api_module
+
+    client, root = configured_client(tmp_path)
+    headers = auth_headers(client)
+    invoice = client.get("/api/invoices").json()["items"][0]
+    calls = []
+    monkeypatch.setattr(api_module, "_reveal_in_explorer", lambda path: calls.append(path))
+    response = client.post(f"/api/invoices/{invoice['id']}/reveal", headers=headers, json={})
+    assert response.status_code == 200
+    assert response.json()["revealed"] == invoice["relative_path"]
+    assert calls == [root / invoice["relative_path"]]
+    assert client.post(f"/api/invoices/{invoice['id']}/reveal", json={}).status_code == 403
+
+
 def test_writes_reject_cross_origin_and_untrusted_host(tmp_path):
     client, _ = configured_client(tmp_path)
     headers = auth_headers(client)

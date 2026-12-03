@@ -126,9 +126,11 @@
     c0.append(check);
     tr.append(c0);
     cell(
-      '<div class="invoice-title">' +
+      '<button class="invoice-title invoice-link reveal-action" data-id="' +
+        item.id +
+        '" type="button" title="在文件夹中显示">' +
         esc(item.invoice_number || item.original_name) +
-        '</div><div class="invoice-sub">' +
+        '</button><div class="invoice-sub">' +
         esc(item.original_name) +
         " · " +
         esc(item.issue_date || "日期待核") +
@@ -460,7 +462,17 @@
       toast(e.message);
     }
   }
-  $("invoice-list").addEventListener("click", (e) => {
+  $("invoice-list").addEventListener("click", async (e) => {
+    const reveal = e.target.closest(".reveal-action");
+    if (reveal) {
+      e.preventDefault();
+      try {
+        await write("/api/invoices/" + reveal.dataset.id + "/reveal", {});
+      } catch (err) {
+        toast(err.message);
+      }
+      return;
+    }
     const b = e.target.closest("button[data-id]");
     if (b) detail(b.dataset.id, b.classList.contains("events-action"));
   });
