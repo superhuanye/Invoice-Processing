@@ -1,0 +1,17 @@
+from fastapi.testclient import TestClient
+
+from invoice_manager.api import create_app
+
+
+def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
+    client = TestClient(create_app(tmp_path / "config.json"))
+    response = client.get("/")
+    assert response.status_code == 200
+    html = response.text
+    for selector in ("setup-panel", "setup-preview", "confirm-setup", "invoice-list", "refresh-status", "scan-now", "batch-preview", "generate-batch", "batch-pdf", "confirm-batch"):
+        assert f'id="{selector}"' in html
+    for label in ("预览文件", "确认全部并初始化", "搜索", "预览批次", "生成 PDF", "打开所选批次 PDF", "确认已报销"):
+        assert label in html
+    assert "/static/app.js" in html and "/static/app.css" in html
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/app.css").status_code == 200
