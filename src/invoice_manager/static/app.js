@@ -16,6 +16,17 @@
       pending_reimbursement: "待报销",
       reimbursed: "已报销",
     },
+    eventLabels = {
+      register_file: "登记原件",
+      confirm_metadata: "核对字段",
+      update_notes: "修改备注",
+      relocate: "归类移动",
+      batch_generated: "生成批次",
+      reimbursement_confirmed: "确认报销",
+      batch_confirmed: "确认批次",
+      batch_artifact_prepared: "登记批次 PDF",
+      batch_generation_compensated: "批次校验回滚",
+    },
     money = (n) => (n == null ? "—" : "¥" + (n / 100).toFixed(2));
   async function api(url, opt = {}) {
     const headers = new Headers(opt.headers || {});
@@ -450,9 +461,9 @@
               timeZone: "Asia/Shanghai",
             }) +
             " · " +
-            ev.action +
+            (eventLabels[ev.action] || ev.action) +
             " · " +
-            ev.result;
+            (ev.result === "success" ? "成功" : ev.result);
           return d;
         }),
       );
