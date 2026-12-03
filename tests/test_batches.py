@@ -120,6 +120,9 @@ def test_unique_outputs_and_multi_page_choice(tmp_path):
     path = root / "src" / "multi.pdf"
     doc = pymupdf.open(path); doc.new_page(); doc.save(path.with_suffix(".tmp")); doc.close()
     path.with_suffix(".tmp").replace(path)
+    multi_bytes = path.read_bytes()
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute("UPDATE invoices SET sha256=? WHERE id=?", (sha256(multi_bytes).hexdigest(), invoice.id))
     with pytest.raises(ValueError):
         service.generate([invoice.id], {}, "multi-no-choice")
     # No mutation after rejected layout choice.
@@ -390,10 +393,11 @@ def test_post_commit_permission_error_compensates_and_audits(tmp_path, monkeypat
     def fail_post_commit_read(path):
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 3:
             raise PermissionError("file temporarily unavailable")
         return original_digest(path)
     monkeypatch.setattr(service, "_file_digest", fail_post_commit_read)
+    # The first read is the source-integrity check; the second is the post-commit read.
     with pytest.raises(ValueError, match="artifact"):
         service.generate([invoice.id], {}, "permission-race")
     assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
@@ -402,3 +406,38 @@ def test_post_commit_permission_error_compensates_and_audits(tmp_path, monkeypat
         actions = [row[0] for row in db.execute("SELECT action FROM events WHERE batch_id=?", ("permission-race",))]
     assert "batch_generated" in actions
     assert "batch_generation_compensated" in actions
+
+
+def test_generation_revalidates_source_before_render(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    root = tmp_path / "root"
+    invoice = add_invoice(repo, root, "swapped-source.pdf")
+    source = root / "src" / "swapped-source.pdf"
+    original_bytes = source.read_bytes()
+    decoy = pymupdf.open(); decoy.new_page()
+    decoy_page = decoy[0]; decoy_page.insert_text((40, 40), "REPLACED SOURCE")
+    replacement = decoy.tobytes(); decoy.close()
+    original_render = __import__("invoice_manager.layout", fromlist=["render_batch"]).render_batch
+    def render_after_source_swap(items, target, **kwargs):
+        source.write_bytes(replacement)
+        return original_render(items, target, **kwargs)
+    monkeypatch.setattr("invoice_manager.batches.render_batch", render_after_source_swap)
+    batch = service.generate([invoice.id], {}, "source-swap-request")
+    with pymupdf.open(batch.output_path) as pdf:
+        text = "".join(page.get_text() for page in pdf)
+    assert "swapped-source.pdf" in text
+    assert "REPLACED SOURCE" not in text
+    source.write_bytes(original_bytes)
+
+
+def test_confirm_rejects_replaced_output(tmp_path):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "confirm-integrity.pdf")
+    batch = service.generate([invoice.id], {}, "confirm-integrity-request")
+    assert repo.get(invoice.id).state == InvoiceState.PENDING_REIMBURSEMENT
+    decoy = pymupdf.open(); decoy.new_page(); decoy.new_page()
+    batch.output_path.write_bytes(decoy.tobytes()); decoy.close()
+    with pytest.raises(ValueError, match="no longer matches"):
+        service.confirm(batch.id)
+    assert repo.get(invoice.id).state == InvoiceState.PENDING_REIMBURSEMENT
+    assert batch_rows(repo)[0][6] == "generated"

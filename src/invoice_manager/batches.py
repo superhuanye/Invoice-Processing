@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import os
+import shutil
 from pathlib import Path
 import re
 import sqlite3
@@ -121,8 +122,15 @@ class BatchService:
             os.close(handle)
             temporary = Path(temp_name)
             temporary.unlink()
-            render_batch(invoices, temporary, page_choices=page_choices,
-                         page_rotations=page_rotations, source_root=self.source_root)
+            self._assert_source_integrity(invoices)
+            render_sources, snapshot_dir = self._snapshot_sources(invoices)
+            try:
+                render_batch(render_sources, temporary,
+                             page_choices=self._remap_paths(page_choices, invoices, snapshot_dir),
+                             page_rotations=self._remap_paths(page_rotations, invoices, snapshot_dir),
+                             source_root=snapshot_dir)
+            finally:
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
             # Snapshot once: validation and identity refer to identical immutable bytes.
             validated_bytes = temporary.read_bytes()
             artifact_digest = hashlib.sha256(validated_bytes).hexdigest()
@@ -190,6 +198,57 @@ class BatchService:
         batch = self._get_batch(request_id)
         assert batch is not None
         return batch
+
+    def _snapshot_sources(self, invoices):
+        """Copy verified sources to a private directory the renderer reads exclusively.
+
+        The HTTP layer validates sources before generation, but render_batch reopens
+        them by path. Rendering from these private copies means a concurrent same-user
+        rewrite of the originals cannot alter what the published PDF embeds.
+        """
+        snapshot_dir = Path(tempfile.mkdtemp(prefix=f".{uuid4().hex}.sources.", dir=self.source_root))
+        for invoice in invoices:
+            relative = invoice.relative_path
+            source = self.source_root / relative if not relative.is_absolute() else relative
+            destination = snapshot_dir / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+        return invoices, snapshot_dir
+
+    def _remap_paths(self, mapping, invoices, snapshot_dir):
+        """Rewrite page decision keys from original absolute paths to snapshot paths."""
+        if not mapping:
+            return mapping
+        remapped = {}
+        for invoice in invoices:
+            relative = invoice.relative_path
+            original = self.source_root / relative if not relative.is_absolute() else relative
+            snapshot = snapshot_dir / relative
+            for key, value in mapping.items():
+                try:
+                    if Path(key).resolve() == original.resolve():
+                        remapped[snapshot] = value
+                        break
+                except (TypeError, OSError):
+                    continue
+        return remapped
+
+    def _assert_source_integrity(self, invoices) -> None:
+        """Re-verify each source file against its recorded digest before rendering.
+
+        A same-user process could replace a source file after the HTTP batch preview
+        validated it. Re-reading and comparing the ledger hash here closes that window,
+        so a published PDF can never embed unreviewed replacement content.
+        """
+        for invoice in invoices:
+            path = invoice.relative_path
+            source = self.source_root / path if not path.is_absolute() else path
+            try:
+                actual = self._file_digest(source)
+            except OSError as error:
+                raise ValueError(f"Invoice source {path} is unavailable") from error
+            if actual != invoice.sha256:
+                raise ValueError(f"Invoice source {path} changed since it was recorded")
 
     @staticmethod
     def _file_digest(path: Path) -> str:
@@ -265,6 +324,10 @@ class BatchService:
                 return self._record(row)
             if row["state"] != "generated" or not row["output_path"] or not Path(row["output_path"]).is_file():
                 raise ValueError("Only a successfully generated batch can be confirmed")
+            identity = db.execute("SELECT details FROM events WHERE batch_id=? AND action='batch_artifact_prepared' AND result='success' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
+            current_digest = self._file_digest(Path(row["output_path"]))
+            if identity is None or current_digest != identity[0]:
+                raise ValueError("Batch PDF no longer matches its validated artifact")
             members = db.execute("SELECT invoice_id FROM batch_items WHERE batch_id=? ORDER BY position", (batch_id,)).fetchall()
             for member in members:
                 changed = db.execute("UPDATE invoices SET state='reimbursed',updated_at=? WHERE id=? AND state='pending_reimbursement'", (now, member[0]))
