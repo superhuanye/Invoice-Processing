@@ -45,9 +45,9 @@ def _total_cents(metadata):
     return metadata.amount_cents + (metadata.tax_cents or 0)
 
 
-def _invoice_json(invoice):
+def _invoice_json(invoice, root_dir=None):
     metadata = asdict(invoice.metadata)
-    return {
+    data = {
         "id": invoice.id, "original_name": invoice.original_name,
         "relative_path": invoice.relative_path.as_posix(), "sha256": invoice.sha256,
         "mime_type": invoice.mime_type, "source": invoice.source,
@@ -56,6 +56,9 @@ def _invoice_json(invoice):
         "total_cents": _total_cents(invoice.metadata),
         "metadata": metadata, **metadata,
     }
+    if root_dir is not None:
+        data["file_available"] = (Path(root_dir) / invoice.relative_path).is_file()
+    return data
 
 
 def _reveal_in_explorer(path: Path) -> None:
@@ -320,7 +323,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         rows = filtered_rows(request, current_rows(request.query_params.get("state")))
         limit = min(max(int(request.query_params.get("limit", "250")), 1), 1000)
         offset = max(int(request.query_params.get("offset", "0")), 0)
-        return {"items": [_invoice_json(row) for row in rows[offset:offset + limit]], "total": len(rows), "offset": offset, "limit": limit, "root_dir": str(config.root_dir)}
+        return {"items": [_invoice_json(row, config.root_dir) for row in rows[offset:offset + limit]], "total": len(rows), "offset": offset, "limit": limit, "root_dir": str(config.root_dir)}
 
     @app.get("/api/invoices/{invoice_id}")
     async def invoice_detail(invoice_id: str):
@@ -330,7 +333,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         invoice = repository.get(invoice_id)
         if invoice is None:
             raise HTTPException(404, "Invoice not found")
-        payload = {"invoice": _invoice_json(invoice)}
+        payload = {"invoice": _invoice_json(invoice, need_config().root_dir)}
         # Pre-fill a not-yet-reviewed invoice with unconfirmed candidates from its original.
         # The user still reviews and saves them; nothing is written here.
         if invoice.state == InvoiceState.PENDING_REVIEW and not any((
@@ -414,7 +417,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
                 raise HTTPException(404, "Invoice not found") from error
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
-            return {"invoice": _invoice_json(result)}
+            return {"invoice": _invoice_json(result, need_config().root_dir)}
         try:
             result = state["ingestor"].confirm_metadata(invoice_id, InvoiceMetadata(**body))
         except KeyError as error:
@@ -495,7 +498,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         finally:
             temporary.unlink(missing_ok=True)
             upload_dir.rmdir()
-        return {"invoice": _invoice_json(result.invoice), "created": result.created, "possible_duplicate_ids": list(result.possible_duplicate_ids)}
+        return {"invoice": _invoice_json(result.invoice, config.root_dir), "created": result.created, "possible_duplicate_ids": list(result.possible_duplicate_ids)}
 
     @app.post("/api/scan")
     async def scan(request: Request, x_invoice_token: str | None = Header(default=None)):

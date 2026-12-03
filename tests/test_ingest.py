@@ -310,6 +310,23 @@ def test_upload_stamps_a_colliding_filename(ledger, tmp_path):
     assert second_invoice.relative_path.parent == first_invoice.relative_path.parent
 
 
+def test_reupload_restores_a_missing_original(ledger, tmp_path):
+    config, _ = ledger
+    (config.data_dir / "分类规则.json").write_text("{}", encoding="utf-8")
+    intake = service(ledger, settle_seconds=0)
+    staged = tmp_path / "restore.pdf"
+    staged.write_bytes(pdf("Seller: Restore Ltd"))
+    first = intake.ingest(staged, "upload").invoice
+    (config.root_dir / first.relative_path).unlink()
+    again = tmp_path / "restore-again.pdf"
+    again.write_bytes(pdf("Seller: Restore Ltd"))
+    restored = intake.ingest(again, "upload")
+    assert restored.created is False
+    path = config.root_dir / restored.invoice.relative_path
+    assert path.is_file()
+    assert path.read_bytes() == again.read_bytes()
+
+
 def test_relocate_updates_ledger_path_for_a_moved_original(ledger, tmp_path):
     config, repo = ledger
     (config.data_dir / "分类规则.json").write_text("{}", encoding="utf-8")

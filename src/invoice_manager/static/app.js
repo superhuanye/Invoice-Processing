@@ -145,7 +145,10 @@
         esc(item.original_name) +
         " · " +
         esc(item.issue_date || "日期待核") +
-        "</div>",
+        "</div>" +
+        (item.file_available === false
+          ? '<span class="missing-tag">文件缺失</span>'
+          : ""),
     );
     cell(
       '<span class="seller" title="' +
@@ -437,6 +440,8 @@
         netCents == null ? null : netCents + (taxCents || 0),
       );
       $("meta-notes").value = item.notes || "";
+      if (item.file_available === false)
+        toast("原件文件已不在磁盘上；请放回原位置或重新上传同一文件恢复。");
       const reimbursed = item.state === "reimbursed";
       for (const field of [
         "meta-number",

@@ -35,6 +35,7 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     assert "保存备注" in script
     assert "total_cents" in script
     assert "reveal-action" in script
+    assert "文件缺失" in script
     assert "/reveal" in script
     assert "登记原件" in script
     assert "确认报销" in script

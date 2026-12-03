@@ -212,6 +212,14 @@ class InvoiceIngestor:
                     sha256=digest.hexdigest(), mime_type=mime, source=source, metadata=metadata)
         return IngestResult(result.invoice, result.created, self.possible_duplicates(result.invoice))
 
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        digest = sha256()
+        with path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b''):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def _publish_upload(
         self, name: str, payload: bytearray, digest: str, mime: str,
         metadata: InvoiceMetadata,
@@ -255,8 +263,19 @@ class InvoiceIngestor:
                 except Exception:
                     destination.unlink(missing_ok=True)
                     raise
-                if not result.created and result.invoice.relative_path != relative:
-                    destination.unlink(missing_ok=True)
+                if not result.created:
+                    existing = result.invoice
+                    current = self.config.root_dir / existing.relative_path
+                    try:
+                        intact = current.is_file() and self._file_digest(current) == digest
+                    except OSError:
+                        intact = False
+                    if intact or existing.relative_path == relative:
+                        destination.unlink(missing_ok=True)
+                    else:
+                        # The ledger lost its original (moved or deleted); adopt this copy.
+                        updated = self.repository.relocate(existing.id, relative)
+                        return RegistrationResult(updated, False)
                 return result
             finally:
                 stream.close()

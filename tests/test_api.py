@@ -113,6 +113,14 @@ def test_reveal_opens_the_invoice_folder(tmp_path, monkeypatch):
     assert client.post(f"/api/invoices/{invoice['id']}/reveal", json={}).status_code == 403
 
 
+def test_list_reports_a_missing_original(tmp_path):
+    client, root = configured_client(tmp_path)
+    item = client.get("/api/invoices").json()["items"][0]
+    assert item["file_available"] is True
+    (root / item["relative_path"]).unlink()
+    assert client.get("/api/invoices").json()["items"][0]["file_available"] is False
+
+
 def test_writes_reject_cross_origin_and_untrusted_host(tmp_path):
     client, _ = configured_client(tmp_path)
     headers = auth_headers(client)

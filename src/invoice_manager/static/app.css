@@ -348,6 +348,16 @@ th:first-child {
   color: #96a1b0;
   margin-top: 4px;
 }
+.missing-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: #fdecec;
+  color: #b42318;
+  font-size: 10px;
+  font-weight: 700;
+}
 .invoice-notes {
   display: inline-block;
   max-width: 160px;
