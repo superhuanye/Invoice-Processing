@@ -14,7 +14,7 @@ py -3 -m venv .venv
 
 如果没有 `py` 但已有合适版本的 `python`，第一行可改用 `python -m venv .venv`。启动脚本不会下载或安装依赖。如果 PowerShell 执行策略禁止脚本，不用改全局策略，可直接运行 `.\.venv\Scripts\python.exe -m invoice_manager.launcher`。
 
-管理页默认是 <http://127.0.0.1:8765/>，服务只监听 IPv4 回环。同一端口和配置重复启动时复用现有进程；若是其他服务或配置，启动器会报错，不打开浏览器。用 `-NoBrowser` 禁止自动打开；用 `-Port` 修改端口，`-Config` 指定设置 JSON 的路径（**不是**发票目录）。Python 模块的等效参数是 `--no-browser`、`--port` 和 `--config`。默认配置文件是 `%LOCALAPPDATA%\InvoiceProcessing\config.json`。
+管理页默认是 <http://127.0.0.1:8765/>，服务只监听 IPv4 回环。同一端口和配置重复启动时复用现有进程；若是其他服务或配置，启动器会报错，不打开浏览器。用 `-NoBrowser` 禁止自动打开；用 `-Port` 修改端口，`-Config` 指定设置 JSON 的路径（**不是**发票目录）。Python 模块的等效参数是 `--no-browser`、`--port` 和 `--config`。默认配置文件是 `%LOCALAPPDATA%\InvoiceProcessing\config.json`。同一发票目录一次由一个本机进程管理。若其他端口已打开该台账，请使用原管理页，或停止原服务后再接管。
 
 正常停机：回到最初启动服务的 PowerShell，按一次 `Ctrl+C`，等进程退出后再备份或恢复。只关闭浏览器标签页、或退出后来复用实例的启动命令，不会停止服务。
 

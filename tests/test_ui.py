@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 
 from invoice_manager.api import create_app
@@ -19,6 +21,6 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     assert client.get("/static/app.css").status_code == 200
     assert 'id="pending-batch-detail"' in html
     assert "new Option((x.invoice_numbers" not in script
-    assert "x.id.slice(0,8)" in script
-    assert "position:sticky" not in css
+    assert re.search(r"x\.id\.slice\(\s*0,\s*8\s*\)", script)
+    assert not re.search(r"position:\s*sticky", css)
     assert ".pending-batch-detail" in css
