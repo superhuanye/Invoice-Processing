@@ -214,3 +214,37 @@ def test_metadata_correction_is_blocked_while_rendering(tmp_path, monkeypatch):
     assert not worker.is_alive()
     assert outcome[0].total_cents == 321
     assert repo.get(invoice.id).metadata.amount_cents == 321
+
+
+def test_reconcile_page_count_and_digest_come_from_same_file_bytes(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "racing.pdf")
+    output = service.output_dir / "batch-racing.pdf"
+    _write_pdf(output, "committed artifact")
+    committed_bytes = output.read_bytes()
+    decoy = pymupdf.open()
+    decoy.new_page()
+    decoy.new_page()
+    decoy_bytes = decoy.tobytes()
+    decoy.close()
+    with sqlite3.connect(repo.db_path) as db:
+        db.execute("INSERT INTO batches(id,created_at,output_path,invoice_count,total_cents,state) VALUES(?,?,?,?,?,?)",
+                   ("racing", "now", str(output), 1, 123, "generating"))
+        db.execute("INSERT INTO batch_items(batch_id,invoice_id,position,state) VALUES(?,?,?,?)",
+                   ("racing", invoice.id, 0, "generating"))
+        db.execute("INSERT INTO events(occurred_at,batch_id,action,result,details) VALUES(?,?,?,?,?)",
+                   ("now", "racing", "batch_artifact_prepared", "success", sha256(committed_bytes).hexdigest()))
+    original_open = pymupdf.open
+    injected = False
+    def replace_during_first_read(*args, **kwargs):
+        nonlocal injected
+        if args and args[0] == output and not injected:
+            injected = True
+            return original_open(stream=decoy_bytes, filetype="pdf")
+        return original_open(*args, **kwargs)
+    monkeypatch.setattr(pymupdf, "open", replace_during_first_read)
+    service.reconcile()
+    with sqlite3.connect(repo.db_path) as db:
+        state, page_count = db.execute("SELECT state,page_count FROM batches WHERE id='racing'").fetchone()
+    assert state == "generated"
+    assert page_count == 1

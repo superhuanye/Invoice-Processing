@@ -135,7 +135,7 @@ class BatchService:
                 os.link(temporary, final)
             temporary.unlink(missing_ok=True)
             temporary = None
-            self._complete(request_id, page_count)
+            self._complete(request_id, page_count, artifact_digest)
         except BaseException:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -160,7 +160,7 @@ class BatchService:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _complete(self, batch_id: str, page_count: int) -> None:
+    def _complete(self, batch_id: str, page_count: int, artifact_digest: str) -> None:
         now = datetime.now(UTC).isoformat()
         with connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
@@ -169,7 +169,7 @@ class BatchService:
                 return
             identity = db.execute("SELECT details FROM events WHERE batch_id=? AND action='batch_artifact_prepared' AND result='success' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
             output = Path(batch["output_path"]) if batch["output_path"] else None
-            if identity is None or output is None or not output.is_file() or self._file_digest(output) != identity[0]:
+            if identity is None or identity[0] != artifact_digest or output is None or not output.is_file():
                 raise ValueError("Published PDF does not match its committed validated artifact identity")
             members = db.execute("SELECT invoice_id FROM batch_items WHERE batch_id=? ORDER BY position", (batch_id,)).fetchall()
             for member in members:
@@ -211,11 +211,13 @@ class BatchService:
         for batch_id, path in pending:
             if path and path.is_file():
                 try:
-                    with pymupdf.open(path) as pdf:
+                    artifact_bytes = path.read_bytes()
+                    artifact_digest = hashlib.sha256(artifact_bytes).hexdigest()
+                    with pymupdf.open(stream=artifact_bytes, filetype="pdf") as pdf:
                         page_count = pdf.page_count
                         if page_count < 1:
                             raise ValueError("empty PDF")
-                    self._complete(batch_id, page_count)
+                    self._complete(batch_id, page_count, artifact_digest)
                     recovered.append(batch_id)
                     continue
                 except Exception:
