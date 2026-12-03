@@ -24,3 +24,6 @@ def test_home_page_has_accessible_workflow_and_local_assets(tmp_path):
     assert re.search(r"x\.id\.slice\(\s*0,\s*8\s*\)", script)
     assert not re.search(r"position:\s*sticky", css)
     assert ".pending-batch-detail" in css
+    assert 'class="invoice-notes"' in script
+    assert "item.notes" in script
+    assert ".invoice-notes" in css

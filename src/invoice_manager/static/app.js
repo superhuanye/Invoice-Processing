@@ -122,6 +122,13 @@
     const c0 = document.createElement("td");
     c0.append(check);
     tr.append(c0);
+    const note = item.notes
+      ? '<div class="invoice-notes" title="' +
+        esc(item.notes) +
+        '">备注：' +
+        esc(item.notes) +
+        "</div>"
+      : "";
     cell(
       '<div class="invoice-title">' +
         esc(item.invoice_number || item.original_name) +
@@ -129,7 +136,8 @@
         esc(item.original_name) +
         " · " +
         esc(item.issue_date || "日期待核") +
-        "</div>",
+        "</div>" +
+        note,
     );
     cell(
       '<span class="seller" title="' +

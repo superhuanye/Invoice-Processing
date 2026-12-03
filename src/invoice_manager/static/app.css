@@ -335,6 +335,15 @@ th:first-child {
   color: #96a1b0;
   margin-top: 4px;
 }
+.invoice-notes {
+  max-width: 260px;
+  margin-top: 3px;
+  font-size: 10px;
+  color: #718096;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .seller {
   max-width: 140px;
   overflow: hidden;
