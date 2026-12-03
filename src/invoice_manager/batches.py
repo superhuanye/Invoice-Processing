@@ -133,9 +133,26 @@ class BatchService:
                 with connect(self.repository.db_path) as db:
                     db.execute("UPDATE batches SET output_path=? WHERE id=? AND state='generating'", (str(final), request_id))
                 os.link(temporary, final)
+            published_bytes = final.read_bytes()
+            published_digest = hashlib.sha256(published_bytes).hexdigest()
+            if published_digest != artifact_digest:
+                with connect(self.repository.db_path) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    failed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (request_id,))
+                    if failed.rowcount == 1:
+                        db.execute("DELETE FROM batch_items WHERE batch_id=?", (request_id,))
+                raise ValueError("Published PDF does not match its committed validated artifact identity")
+            with pymupdf.open(stream=published_bytes, filetype="pdf") as pdf:
+                page_count = pdf.page_count
+                if page_count < 1:
+                    raise ValueError("Published PDF contains no pages")
             temporary.unlink(missing_ok=True)
             temporary = None
-            self._complete(request_id, page_count, artifact_digest)
+            completed = self._complete(request_id, page_count, published_digest)
+            if not completed:
+                current = self._get_batch(request_id)
+                if current is None or current.state != "generated":
+                    raise ValueError("Published PDF does not match its committed validated artifact identity")
         except BaseException:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -160,17 +177,21 @@ class BatchService:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _complete(self, batch_id: str, page_count: int, artifact_digest: str) -> None:
+    def _complete(self, batch_id: str, page_count: int, artifact_digest: str) -> bool:
         now = datetime.now(UTC).isoformat()
         with connect(self.repository.db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             batch = db.execute("SELECT * FROM batches WHERE id=?", (batch_id,)).fetchone()
             if batch is None or batch["state"] != "generating":
-                return
+                return False
             identity = db.execute("SELECT details FROM events WHERE batch_id=? AND action='batch_artifact_prepared' AND result='success' ORDER BY id DESC LIMIT 1", (batch_id,)).fetchone()
             output = Path(batch["output_path"]) if batch["output_path"] else None
-            if identity is None or identity[0] != artifact_digest or output is None or not output.is_file():
-                raise ValueError("Published PDF does not match its committed validated artifact identity")
+            output_digest = self._file_digest(output) if output is not None and output.is_file() else None
+            if identity is None or identity[0] != artifact_digest or output_digest != artifact_digest:
+                failed = db.execute("UPDATE batches SET state='failed' WHERE id=? AND state='generating'", (batch_id,))
+                if failed.rowcount == 1:
+                    db.execute("DELETE FROM batch_items WHERE batch_id=?", (batch_id,))
+                return False
             members = db.execute("SELECT invoice_id FROM batch_items WHERE batch_id=? ORDER BY position", (batch_id,)).fetchall()
             for member in members:
                 updated = db.execute("UPDATE invoices SET state='pending_reimbursement',updated_at=? WHERE id=? AND state='reimbursable'", (now, member[0]))
@@ -179,6 +200,7 @@ class BatchService:
                 db.execute("UPDATE batch_items SET state='generated' WHERE batch_id=? AND invoice_id=?", (batch_id, member[0]))
                 db.execute("INSERT INTO events(occurred_at,invoice_id,batch_id,action,result) VALUES(?,?,?,'batch_generated','success')", (now, member[0], batch_id))
             db.execute("UPDATE batches SET state='generated',page_count=?,generated_at=? WHERE id=?", (page_count, now, batch_id))
+            return True
 
     def confirm(self, batch_id: str) -> Batch:
         now = datetime.now(UTC).isoformat()
@@ -217,8 +239,10 @@ class BatchService:
                         page_count = pdf.page_count
                         if page_count < 1:
                             raise ValueError("empty PDF")
-                    self._complete(batch_id, page_count, artifact_digest)
-                    recovered.append(batch_id)
+                    if self._complete(batch_id, page_count, artifact_digest):
+                        recovered.append(batch_id)
+                    else:
+                        failed.append(batch_id)
                     continue
                 except Exception:
                     pass

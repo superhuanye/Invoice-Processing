@@ -1,4 +1,6 @@
 from hashlib import sha256
+import os
+from pathlib import Path
 import sqlite3
 from threading import Event, Thread
 
@@ -248,3 +250,43 @@ def test_reconcile_page_count_and_digest_come_from_same_file_bytes(tmp_path, mon
         state, page_count = db.execute("SELECT state,page_count FROM batches WHERE id='racing'").fetchone()
     assert state == "generated"
     assert page_count == 1
+
+
+def test_generation_rejects_replaced_published_pdf_before_ledger_commit(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "publish-race.pdf")
+    decoy = pymupdf.open()
+    decoy.new_page()
+    decoy.new_page()
+    replacement = decoy.tobytes()
+    decoy.close()
+    real_link = os.link
+    def publish_then_replace(source, destination):
+        real_link(source, destination)
+        if Path(destination).name.startswith("batch-"):
+            Path(destination).write_bytes(replacement)
+    monkeypatch.setattr("invoice_manager.batches.os.link", publish_then_replace)
+    with pytest.raises(ValueError, match="artifact"):
+        service.generate([invoice.id], {}, "publish-race")
+    assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
+    assert batch_rows(repo)[0][6] == "failed"
+
+
+def test_generation_rechecks_published_identity_inside_completion(tmp_path, monkeypatch):
+    repo, service = make_service(tmp_path)
+    invoice = add_invoice(repo, tmp_path / "root", "complete-race.pdf")
+    decoy = pymupdf.open()
+    decoy.new_page()
+    decoy.new_page()
+    replacement = decoy.tobytes()
+    decoy.close()
+    original_complete = service._complete
+    output = service.output_dir / "batch-complete-race.pdf"
+    def replace_before_completion(batch_id, page_count, artifact_digest):
+        output.write_bytes(replacement)
+        return original_complete(batch_id, page_count, artifact_digest)
+    monkeypatch.setattr(service, "_complete", replace_before_completion)
+    with pytest.raises(ValueError, match="artifact"):
+        service.generate([invoice.id], {}, "complete-race")
+    assert repo.get(invoice.id).state == InvoiceState.REIMBURSABLE
+    assert batch_rows(repo)[0][6] != "generated"
