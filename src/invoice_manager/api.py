@@ -24,6 +24,7 @@ from .db import connect, initialize_database
 from .export import export_csv, export_xlsx
 from .ingest import DirectoryMonitor, InvoiceIngestor, MAX_FILE_BYTES
 from .models import InvoiceMetadata, InvoiceState
+from .recognition import inspect_content
 from .paths import directory_chain, is_reparse_point
 from .repository import InvoiceRepository
 from .runtime_lock import LedgerInUseError, ledger_lock
@@ -304,7 +305,21 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         invoice = repository.get(invoice_id)
         if invoice is None:
             raise HTTPException(404, "Invoice not found")
-        return {"invoice": _invoice_json(invoice)}
+        payload = {"invoice": _invoice_json(invoice)}
+        # Pre-fill a not-yet-reviewed invoice with unconfirmed candidates from its original.
+        # The user still reviews and saves them; nothing is written here.
+        if invoice.state == InvoiceState.PENDING_REVIEW and not any((
+            invoice.metadata.invoice_number, invoice.metadata.issue_date,
+            invoice.metadata.seller, invoice.metadata.amount_cents,
+        )):
+            try:
+                raw = _safe_bytes(need_config(), invoice.relative_path, invoice.sha256)
+                _mime, candidate = inspect_content(invoice.relative_path.suffix.lower(), raw)
+            except (HTTPException, ValueError):
+                candidate = None
+            if candidate is not None and candidate.recognition_source:
+                payload["candidates"] = asdict(candidate)
+        return payload
 
     @app.get("/api/invoices/{invoice_id}/file")
     async def invoice_file(invoice_id: str):

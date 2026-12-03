@@ -391,17 +391,25 @@
   });
   async function detail(id, onlyEvents = false) {
     try {
-      const item = (await api("/api/invoices/" + id)).invoice;
-      $("detail-title").textContent = item.invoice_number || item.original_name;
+      const payload = await api("/api/invoices/" + id);
+      const item = payload.invoice;
+      const candidate = payload.candidates || {};
+      const cents = (value) =>
+        value == null ? "" : (value / 100).toFixed(2);
+      $("detail-title").textContent =
+        item.invoice_number || candidate.invoice_number || item.original_name;
       $("invoice-preview").src = "/api/invoices/" + id + "/file";
       $("metadata-id").value = id;
-      $("meta-number").value = item.invoice_number || "";
-      $("meta-date").value = item.issue_date || "";
-      $("meta-seller").value = item.seller || "";
-      $("meta-amount").value =
-        item.amount_cents == null ? "" : (item.amount_cents / 100).toFixed(2);
-      $("meta-tax").value =
-        item.tax_cents == null ? "" : (item.tax_cents / 100).toFixed(2);
+      $("meta-number").value =
+        item.invoice_number || candidate.invoice_number || "";
+      $("meta-date").value = item.issue_date || candidate.issue_date || "";
+      $("meta-seller").value = item.seller || candidate.seller || "";
+      $("meta-amount").value = cents(
+        item.amount_cents != null ? item.amount_cents : candidate.amount_cents,
+      );
+      $("meta-tax").value = cents(
+        item.tax_cents != null ? item.tax_cents : candidate.tax_cents,
+      );
       $("meta-notes").value = item.notes || "";
       const events = (await api("/api/invoices/" + id + "/events")).items;
       $("event-list").replaceChildren(
