@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Literal
 from uuid import uuid4
 
+from .classify import folder_for_seller
 from .config import AppConfig, SAMPLE_FILENAME
 from .models import Invoice, InvoiceMetadata, RegistrationResult
 from .paths import absolute_path, directory_chain, is_reparse_point
@@ -205,9 +206,16 @@ class InvoiceIngestor:
         metadata: InvoiceMetadata,
     ) -> RegistrationResult:
         originals = self.config.originals_dir
-        original_chain = directory_chain(originals)
-        if len(original_chain) != len(originals.parents) + 1:
-            raise FileNotFoundError(originals)
+        folder = folder_for_seller(metadata.seller, self.config.data_dir)
+        destination_root = originals
+        if folder and folder.casefold() not in {
+            self.config.data_dir.name.casefold(), self.config.batches_dir.name.casefold(),
+        }:
+            destination_root = self.config.root_dir / folder
+        destination_root.mkdir(parents=True, exist_ok=True)
+        original_chain = directory_chain(destination_root)
+        if len(original_chain) != len(destination_root.parents) + 1:
+            raise FileNotFoundError(destination_root)
         stage = self.config.data_dir / '.upload-staging'
         directory_chain(stage)
         stage.mkdir(exist_ok=True)
@@ -219,10 +227,10 @@ class InvoiceIngestor:
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.close()
-                if directory_chain(originals) != original_chain or directory_chain(stage) != stage_chain:
+                if directory_chain(destination_root) != original_chain or directory_chain(stage) != stage_chain:
                     raise _FileChanged('Upload directories changed during intake')
                 while True:
-                    destination = originals / (uuid4().hex + suffix)
+                    destination = destination_root / (uuid4().hex + suffix)
                     try:
                         # Same-volume publication: atomic and never replaces a destination.
                         os.link(temporary, destination)

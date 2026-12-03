@@ -145,6 +145,23 @@ class InvoiceRepository:
             self._add_event(connection, invoice_id, "update_notes", now)
             return _invoice(row)
 
+    def relocate(self, invoice_id: str, relative_path: str | Path) -> Invoice:
+        """Point an invoice at a moved original after a managed reclassification."""
+        windows_path = PureWindowsPath(relative_path)
+        if windows_path.anchor or not windows_path.parts or ".." in windows_path.parts:
+            raise ValueError("Invoice path must be relative to the root")
+        now = datetime.now(UTC).isoformat()
+        with connect(self.db_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "UPDATE invoices SET relative_path=?, updated_at=? WHERE id=? RETURNING *",
+                (Path(relative_path).as_posix(), now, invoice_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(invoice_id)
+            self._add_event(connection, invoice_id, "relocate", now)
+            return _invoice(row)
+
     @staticmethod
     def _add_event(connection: sqlite3.Connection, invoice_id: str, action: str, now: str) -> None:
         connection.execute(
