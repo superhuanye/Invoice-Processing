@@ -88,7 +88,7 @@ class BatchService:
                     or type(meta.amount_cents) is not int):
                 raise ValueError(f"Invoice {invoice_id} has unconfirmed metadata or amount")
             invoices.append(invoice)
-        total = sum(item.metadata.amount_cents for item in invoices)
+        total = sum(item.metadata.amount_cents + (item.metadata.tax_cents or 0) for item in invoices)
         now = datetime.now(UTC).isoformat()
         final = self.output_dir / f"batch-{request_id}.pdf"
         if final.exists():

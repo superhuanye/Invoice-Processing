@@ -143,12 +143,12 @@
               ><label>开票日期起<input id="date-from" type="date" /></label
               ><label>至<input id="date-to" type="date" /></label
               ><label
-                >最低金额（元）<input
+                >最低总计（元）<input
                   id="amount-min"
                   inputmode="decimal"
                   placeholder="不限" /></label
               ><label
-                >最高金额（元）<input
+                >最高总计（元）<input
                   id="amount-max"
                   inputmode="decimal"
                   placeholder="不限" /></label
@@ -158,7 +158,7 @@
                   <option value="issue_date">开票日期</option>
                   <option value="invoice_number">票号</option>
                   <option value="seller">销售方</option>
-                  <option value="amount_cents">金额</option>
+                  <option value="amount_cents">总计</option>
                   <option value="state">状态</option>
                 </select></label
               >
@@ -171,7 +171,7 @@
                     <th>发票信息</th>
                     <th>销售方</th>
                     <th>开票日期</th>
-                    <th class="number">金额</th>
+                    <th class="number">总计</th>
                     <th>状态</th>
                     <th>备注</th>
                     <th>操作</th>
@@ -199,7 +199,7 @@
                 <span>已选择</span><strong id="batch-count">0 张</strong>
               </div>
               <div class="batch-summary">
-                <span>金额合计</span><strong id="batch-total">¥0.00</strong>
+                <span>总计</span><strong id="batch-total">¥0.00</strong>
               </div>
               <button
                 id="batch-preview"
@@ -303,6 +303,7 @@
                 inputmode="decimal"
                 required /></label
             ><label>税额（元）<input id="meta-tax" inputmode="decimal" /></label
+            ><label>总计（元）<input id="meta-total" readonly /></label
             ><label>备注<input id="meta-notes" maxlength="500" /></label
             ><button id="save-metadata" class="button primary" type="submit">
               保存并标记可报销

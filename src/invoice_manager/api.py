@@ -38,6 +38,12 @@ def default_config_path() -> Path:
     return Path(base) / "InvoiceProcessing" / "config.json"
 
 
+def _total_cents(metadata):
+    if metadata.amount_cents is None:
+        return None
+    return metadata.amount_cents + (metadata.tax_cents or 0)
+
+
 def _invoice_json(invoice):
     metadata = asdict(invoice.metadata)
     return {
@@ -46,6 +52,7 @@ def _invoice_json(invoice):
         "mime_type": invoice.mime_type, "source": invoice.source,
         "imported_at": invoice.imported_at, "state": invoice.state.value,
         "created_at": invoice.created_at, "updated_at": invoice.updated_at,
+        "total_cents": _total_cents(invoice.metadata),
         "metadata": metadata, **metadata,
     }
 
@@ -211,9 +218,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         except ValueError as error:
             raise HTTPException(422, "Amount filters must be integer cents") from error
         if low_value is not None:
-            rows = [row for row in rows if row.metadata.amount_cents is not None and row.metadata.amount_cents >= low_value]
+            rows = [row for row in rows if _total_cents(row.metadata) is not None and _total_cents(row.metadata) >= low_value]
         if high_value is not None:
-            rows = [row for row in rows if row.metadata.amount_cents is not None and row.metadata.amount_cents <= high_value]
+            rows = [row for row in rows if _total_cents(row.metadata) is not None and _total_cents(row.metadata) <= high_value]
         start, end = request.query_params.get("from"), request.query_params.get("to")
         if start:
             rows = [row for row in rows if row.metadata.issue_date and row.metadata.issue_date >= start]
@@ -225,7 +232,18 @@ def create_app(config_file: Path | None = None) -> FastAPI:
             raise HTTPException(400, "Unsupported sort field")
         reverse = request.query_params.get("direction", "desc") == "desc"
         def key(row):
-            value = row.metadata.invoice_number if sort == "invoice_number" else row.metadata.issue_date if sort == "issue_date" else row.metadata.seller if sort == "seller" else row.metadata.amount_cents if sort == "amount_cents" else row.state.value if sort == "state" else row.imported_at
+            if sort == "invoice_number":
+                value = row.metadata.invoice_number
+            elif sort == "issue_date":
+                value = row.metadata.issue_date
+            elif sort == "seller":
+                value = row.metadata.seller
+            elif sort == "amount_cents":
+                value = _total_cents(row.metadata)
+            elif sort == "state":
+                value = row.state.value
+            else:
+                value = row.imported_at
             return (value is None, value if value is not None else "")
         return sorted(rows, key=key, reverse=reverse)
 
@@ -485,7 +503,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
                     raise HTTPException(422, f"Cannot preview {invoice.original_name}: {error}") from error
             else:
                 pages = 1
-            total += invoice.metadata.amount_cents or 0
+            total += _total_cents(invoice.metadata) or 0
             items.append(_invoice_json(invoice))
             sources.append({"invoice_id": invoice.id, "name": invoice.original_name, "page_count": pages, "requires_page_choice": pages > 1, "relative_path": invoice.relative_path.as_posix()})
         return {"items": items, "invoice_ids": ids, "sources": sources, "invoice_count": len(items), "page_count": sum(source["page_count"] for source in sources), "total_cents": total, "page_choices": ["all", "cancel"], "rotations": [0, 90, 180, 270]}

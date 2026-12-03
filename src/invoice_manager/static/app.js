@@ -60,6 +60,9 @@
     const v = Number(n);
     return Number.isFinite(v) ? Math.round(v * 100) : NaN;
   }
+  function decimal(n) {
+    return n == null ? "" : (n / 100).toFixed(2);
+  }
   async function status() {
     const s = await api("/api/health"),
       pill = $("monitor-pill"),
@@ -139,7 +142,7 @@
         "</span>",
     );
     cell(esc(item.issue_date || "—"));
-    cell('<span class="number">' + money(item.amount_cents) + "</span>");
+    cell('<span class="number">' + money(item.total_cents) + "</span>");
     cell(
       '<span class="state-tag ' +
         item.state +
@@ -180,7 +183,7 @@
     $("batch-total").textContent = money(
       rows
         .filter((x) => selected.has(x.id))
-        .reduce((a, x) => a + (x.amount_cents || 0), 0),
+        .reduce((a, x) => a + (x.total_cents || 0), 0),
     );
     $("batch-preview").disabled = selected.size === 0;
   }
@@ -403,8 +406,6 @@
       const payload = await api("/api/invoices/" + id);
       const item = payload.invoice;
       const candidate = payload.candidates || {};
-      const cents = (value) =>
-        value == null ? "" : (value / 100).toFixed(2);
       $("detail-title").textContent =
         item.invoice_number || candidate.invoice_number || item.original_name;
       $("invoice-preview").src = "/api/invoices/" + id + "/file";
@@ -413,11 +414,14 @@
         item.invoice_number || candidate.invoice_number || "";
       $("meta-date").value = item.issue_date || candidate.issue_date || "";
       $("meta-seller").value = item.seller || candidate.seller || "";
-      $("meta-amount").value = cents(
-        item.amount_cents != null ? item.amount_cents : candidate.amount_cents,
-      );
-      $("meta-tax").value = cents(
-        item.tax_cents != null ? item.tax_cents : candidate.tax_cents,
+      const netCents =
+        item.amount_cents != null ? item.amount_cents : candidate.amount_cents;
+      const taxCents =
+        item.tax_cents != null ? item.tax_cents : candidate.tax_cents;
+      $("meta-amount").value = decimal(netCents);
+      $("meta-tax").value = decimal(taxCents);
+      $("meta-total").value = decimal(
+        netCents == null ? null : netCents + (taxCents || 0),
       );
       $("meta-notes").value = item.notes || "";
       const reimbursed = item.state === "reimbursed";
@@ -463,6 +467,19 @@
   $("close-detail").addEventListener("click", () =>
     $("invoice-dialog").close(),
   );
+  function syncTotal() {
+    const net = dollars($("meta-amount").value),
+      tax = dollars($("meta-tax").value);
+    if (Number.isNaN(net) || net == null) {
+      $("meta-total").value = "";
+      return;
+    }
+    $("meta-total").value = decimal(
+      net + (Number.isNaN(tax) || tax == null ? 0 : tax),
+    );
+  }
+  $("meta-amount").addEventListener("input", syncTotal);
+  $("meta-tax").addEventListener("input", syncTotal);
   $("metadata-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const reimbursed = $("metadata-form").dataset.state === "reimbursed";
@@ -511,7 +528,7 @@
         batchPreview.invoice_count +
         " 张发票 · " +
         batchPreview.page_count +
-        " 页 · 合计 " +
+        " 页 · 总计 " +
         money(batchPreview.total_cents);
       root.append(summary);
       for (const source of batchPreview.sources) {
@@ -596,7 +613,7 @@
           batchPreview.invoice_count +
           " 张发票、" +
           batchPreview.page_count +
-          " 页，金额合计 " +
+          " 页，总计 " +
           money(batchPreview.total_cents) +
           "？",
       )

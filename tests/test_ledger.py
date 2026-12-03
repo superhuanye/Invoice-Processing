@@ -12,7 +12,7 @@ from string import ascii_uppercase
 import pytest
 
 from invoice_manager.config import AppConfig, initialize_root, preview_root
-from invoice_manager.db import LedgerError, connect
+from invoice_manager.db import SCHEMA_VERSION, LedgerError, connect, initialize_database
 from invoice_manager.models import InvoiceMetadata, InvoiceState
 from invoice_manager.repository import InvoiceRepository
 
@@ -79,7 +79,28 @@ def test_confirmed_initialization_preserves_original_and_existing_ledger(tmp_pat
     assert InvoiceRepository(result.config.db_path).get(registered.id) == registered
     assert sha256(original.read_bytes()).hexdigest() == original_hash
     with connect(result.config.db_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+
+def test_version_one_ledger_migrates_tax_inclusive_amounts(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    initialize_database(path)
+    with connect(path) as connection:
+        connection.execute(
+            "INSERT INTO invoices (id,original_name,relative_path,sha256,mime_type,source,imported_at,"
+            "invoice_number,issue_date,seller,amount_cents,tax_cents,recognition_source,state,notes,created_at,updated_at) "
+            "VALUES ('i1','a.pdf','发票原件/a.pdf',?,'application/pdf','external','2026-01-01',"
+            "'1','2026-01-01','Seller',2000,113,NULL,'reimbursable',NULL,'2026-01-01','2026-01-01')",
+            (sha256(b"a").hexdigest(),),
+        )
+        connection.execute("PRAGMA user_version = 1")
+    initialize_database(path)
+    with connect(path) as connection:
+        amount, tax = connection.execute(
+            "SELECT amount_cents, tax_cents FROM invoices WHERE id='i1'"
+        ).fetchone()
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+    assert (amount, tax, version) == (1887, 113, SCHEMA_VERSION)
 
 
 def test_initialize_rejects_unpreviewed_selection_without_writes(tmp_path):

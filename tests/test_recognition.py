@@ -36,8 +36,9 @@ def test_column_layout_candidates_are_extracted():
     assert metadata.invoice_number == "26112000005202659176"
     assert metadata.issue_date == "2026-11-30"
     assert metadata.seller == "北京春田知韵科技有限公司"
-    assert metadata.amount_cents == 6800
+    assert metadata.amount_cents == 6415
     assert metadata.tax_cents == 385
+    assert metadata.amount_cents + metadata.tax_cents == 6800
     assert metadata.recognition_source == "pdf_text"
 
 

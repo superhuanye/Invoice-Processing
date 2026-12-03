@@ -56,16 +56,17 @@ def test_setup_upload_review_preview_batch_download_and_confirm(tmp_path):
     assert invoice["state"] == "pending_review"
     assert invoice["original_name"] == "second.pdf"
     assert client.get(f"/api/invoices/{invoice['id']}/file").status_code == 200
-    review = client.patch(f"/api/invoices/{invoice['id']}", headers=headers, json={"invoice_number":"00000999","issue_date":"2026-12-01","seller":"Example Ltd","amount_cents":1234,"notes":"=1+1"})
+    review = client.patch(f"/api/invoices/{invoice['id']}", headers=headers, json={"invoice_number":"00000999","issue_date":"2026-12-01","seller":"Example Ltd","amount_cents":1234,"tax_cents":66,"notes":"=1+1"})
     assert review.status_code == 200
     assert review.json()["invoice"]["state"] == "reimbursable"
+    assert review.json()["invoice"]["total_cents"] == 1300
     assert client.get(f"/api/invoices/{invoice['id']}/events").json()["items"]
     assert client.get("/api/invoices?sort=amount_cents").status_code == 200
     assert client.get("/api/invoices?min_cents=not-cents").status_code == 422
     batch_preview = client.post("/api/batches/preview", headers=headers, json={"invoice_ids":[invoice["id"]]}).json()
     batch = client.post("/api/batches", headers=headers, json={"preview_id":batch_preview["preview_id"],"invoice_ids":[invoice["id"]],"request_id":"testbatch_1","page_choices":{},"page_rotations":{}})
     assert batch.status_code == 201, batch.text
-    assert batch.json()["total_cents"] == 1234
+    assert batch.json()["total_cents"] == 1300
     pdf = client.get(f"/api/batches/testbatch_1/pdf")
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
     from pathlib import Path
@@ -85,7 +86,7 @@ def test_setup_upload_review_preview_batch_download_and_confirm(tmp_path):
     assert workbook.status_code == 200
     sheet = load_workbook(BytesIO(workbook.content), data_only=False).active
     assert sheet["A3"].value == "00000999" and sheet["A3"].data_type == "s" and sheet["A3"].number_format == "@"
-    assert sheet["J3"].value == "'=1+1" and sheet["J3"].data_type == "s"
+    assert sheet["K3"].value == "'=1+1" and sheet["K3"].data_type == "s"
     notes_only = client.patch(f"/api/invoices/{invoice['id']}", headers=headers, json={"notes": "已报销后可修改备注"})
     assert notes_only.status_code == 200
     assert notes_only.json()["invoice"]["notes"] == "已报销后可修改备注"

@@ -10,7 +10,7 @@ import stat
 from .paths import absolute_path, directory_chain, is_reparse_point
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = (
     """CREATE TABLE invoices (
         id TEXT PRIMARY KEY NOT NULL,
@@ -126,7 +126,7 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def initialize_database(path: Path) -> None:
-    """Create the version 1 schema or validate the existing ledger in place."""
+    """Create the current schema or migrate and validate an existing ledger in place."""
     path = absolute_path(Path(path))
     exists = _check_database_paths(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +139,15 @@ def initialize_database(path: Path) -> None:
                     connection.execute(statement)
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
-            if version != SCHEMA_VERSION:
+            if version == 1:
+                # Version 1 stored the tax-inclusive total in amount_cents. The ledger now keeps
+                # 金额 (pre-tax), 税额 and 总计 (= 金额 + 税额), so convert old totals to the pre-tax amount.
+                connection.execute(
+                    "UPDATE invoices SET amount_cents = amount_cents - tax_cents "
+                    "WHERE amount_cents IS NOT NULL AND tax_cents IS NOT NULL AND tax_cents > 0"
+                )
+                connection.execute("PRAGMA user_version = 2")
+            elif version != SCHEMA_VERSION:
                 raise LedgerError(
                     f"Ledger {path} has schema version {version}. Check your backup and app version."
                 )

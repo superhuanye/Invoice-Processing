@@ -130,11 +130,7 @@ def _candidates_from_layout(words):
     hits = _label_indexes(words, _NAME_LABELS)
     if len(hits) >= 2:
         seller = _right_value(words, max(hits, key=lambda index: words[index][0]))
-    amount = None
-    hits = _label_indexes(words, _AMOUNT_LABELS)
-    if hits:
-        amount = _unique(_cents(_right_value(words, index)) for index in hits)
-    tax = None
+    net = tax = None
     heads = [index for index, word in enumerate(words) if word[4] == '合' and word[0] < 200]
     if heads:
         middle = (words[heads[0]][1] + words[heads[0]][3]) / 2
@@ -143,9 +139,19 @@ def _candidates_from_layout(words):
         values = [(_cents(word[4]), word[0]) for word in row if _cents(word[4]) is not None]
         values.sort(key=lambda pair: pair[1])
         if len(values) >= 2:
-            tax = values[-1][0]
-    found = any(value is not None for value in (number, issue_date, seller, amount))
-    return InvoiceMetadata(number, issue_date, seller, amount, tax,
+            net, tax = values[0][0], values[-1][0]
+        elif values:
+            net = values[0][0]
+    total = None
+    hits = _label_indexes(words, _AMOUNT_LABELS)
+    if hits:
+        total = _unique(_cents(_right_value(words, index)) for index in hits)
+    if net is None and total is not None:
+        net = total - tax if tax is not None else total
+    if net is not None and net < 0:
+        net = None
+    found = any(value is not None for value in (number, issue_date, seller, net))
+    return InvoiceMetadata(number, issue_date, seller, net, tax,
                            recognition_source='pdf_text' if found else None)
 
 
