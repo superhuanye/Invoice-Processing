@@ -7,8 +7,12 @@ import os
 from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
+from threading import Lock
+from time import monotonic
+from weakref import WeakKeyDictionary
 
 from .db import initialize_database
+from .paths import absolute_path, directory_chain, is_reparse_point
 
 
 DEFAULT_ROOT_DIR = Path("D:/documents/发票管理")
@@ -67,43 +71,49 @@ class RootInitialization:
     selected_files: tuple[Path, ...]
 
 
-def _check_drive(root: Path) -> None:
-    if root.drive and not root.is_absolute():
-        raise ValueError(f"Use an absolute path on drive {root.drive}")
+@dataclass(frozen=True, slots=True, weakref_slot=True, eq=False)
+class RootPreview:
+    root_dir: Path
+    candidates: tuple[Path, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _RootSnapshot:
+    directories: tuple[tuple[int, int], ...]
+    files: tuple[tuple[Path, int, int, int, int, int], ...]
+
+
+_PREVIEWS: WeakKeyDictionary[RootPreview, tuple[Path, _RootSnapshot, float]] = WeakKeyDictionary()
+_PREVIEW_LOCK = Lock()
+_PREVIEW_LIFETIME_SECONDS = 15 * 60
+
+
+def _root_config(path: str | Path) -> AppConfig:
+    root = absolute_path(Path(path))
     if root.drive and not Path(root.anchor).is_dir():
         raise FileNotFoundError(f"Drive or share is unavailable: {root.anchor}")
-
-
-def _is_reparse_point(entry: os.stat_result) -> bool:
-    return stat.S_ISLNK(entry.st_mode) or bool(
-        getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+    return AppConfig(root)
 
 
 def _raise_scan_error(error: OSError) -> None:
     raise error
 
 
-def preview_root(path: str | Path) -> tuple[Path, ...]:
-    """Return root-relative candidate paths with no filesystem writes."""
-    config = AppConfig(Path(path))
+def _snapshot(config: AppConfig) -> _RootSnapshot:
     root = config.root_dir
-    _check_drive(root)
-    try:
-        root_status = root.stat()
-    except FileNotFoundError:
-        return ()
-    if not stat.S_ISDIR(root_status.st_mode):
-        raise NotADirectoryError(root)
+    directories = directory_chain(root)
+    if len(directories) <= len(root.parents):
+        return _RootSnapshot(directories, ())
 
     candidates = []
     managed_dirs = {config.batches_dir.name.casefold(), config.data_dir.name.casefold()}
-    for location, directories, files in os.walk(root, onerror=_raise_scan_error):
+    for location, children, files in os.walk(root, onerror=_raise_scan_error):
         folder = Path(location)
-        directories[:] = [
-            name for name in directories
+        directory_chain(folder)
+        children[:] = [
+            name for name in children
             if (folder != root or name.casefold() not in managed_dirs)
-            and not _is_reparse_point((folder / name).lstat())
+            and not is_reparse_point((folder / name).lstat())
         ]
         for name in files:
             candidate = folder / name
@@ -112,31 +122,53 @@ def preview_root(path: str | Path) -> tuple[Path, ...]:
             if folder == root and name.casefold() == SAMPLE_FILENAME.casefold():
                 continue
             entry = candidate.lstat()
-            if stat.S_ISREG(entry.st_mode) and not _is_reparse_point(entry):
-                candidates.append(candidate.relative_to(root))
-    return tuple(sorted(candidates))
+            if stat.S_ISREG(entry.st_mode) and not is_reparse_point(entry):
+                candidates.append((
+                    candidate.relative_to(root), entry.st_dev, entry.st_ino,
+                    entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns,
+                ))
+    if directory_chain(root) != directories:
+        raise ValueError("The root changed during preview")
+    return _RootSnapshot(directories, tuple(sorted(candidates)))
+
+
+def preview_root(path: str | Path) -> RootPreview:
+    """Preview candidates without filesystem writes and issue a setup confirmation."""
+    config = _root_config(path)
+    snapshot = _snapshot(config)
+    preview = RootPreview(config.root_dir, tuple(file[0] for file in snapshot.files))
+    with _PREVIEW_LOCK:
+        _PREVIEWS[preview] = (config.root_dir, snapshot, monotonic() + _PREVIEW_LIFETIME_SECONDS)
+    return preview
 
 
 def initialize_root(
-    path: str | Path, selection: Iterable[str | Path]
+    path: str | Path,
+    selection: Iterable[str | Path],
+    *,
+    preview: RootPreview | None = None,
 ) -> RootInitialization:
-    """Initialize a confirmed root and return the selected paths for ingestion."""
-    config = AppConfig(Path(path))
-    selected = tuple(dict.fromkeys(Path(entry) for entry in selection))
-    candidates = set(preview_root(config.root_dir))
-    if not candidates.issuperset(selected):
+    """Consume a preview to confirm setup with the caller's explicit selection."""
+    config = _root_config(path)
+    with _PREVIEW_LOCK:
+        issued = _PREVIEWS.pop(preview, None) if type(preview) is RootPreview else None
+    if issued is None or str(issued[0]) != str(config.root_dir):
+        raise ValueError("An unused preview for this root is required")
+    _, snapshot, expires_at = issued
+    selected_names = tuple(dict.fromkeys(Path(entry).as_posix() for entry in selection))
+    candidates = {file[0].as_posix(): file[0] for file in snapshot.files}
+    if not set(selected_names).issubset(candidates):
         raise ValueError("Initial selection contains a path outside the preview candidates")
+    selected = tuple(candidates[name] for name in selected_names)
+    if monotonic() >= expires_at or _snapshot(config) != snapshot:
+        raise ValueError("The preview is stale. Preview the root again before confirming")
 
     managed_dirs = (config.originals_dir, config.batches_dir, config.data_dir)
     for directory in managed_dirs:
-        try:
-            entry = directory.lstat()
-        except FileNotFoundError:
-            continue
-        if _is_reparse_point(entry) or not stat.S_ISDIR(entry.st_mode):
-            raise NotADirectoryError(f"Managed path must be a directory: {directory}")
+        directory_chain(directory)
 
     initialize_database(config.db_path)
     for directory in managed_dirs:
+        directory_chain(directory)
         directory.mkdir(parents=True, exist_ok=True)
     return RootInitialization(config, selected)

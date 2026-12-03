@@ -1,4 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+import os
+import subprocess
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -32,7 +36,7 @@ def test_unicode_config_round_trip(tmp_path):
 def test_preview_missing_root_does_not_create_it(tmp_path):
     root = tmp_path / "发票管理"
 
-    assert preview_root(root) == ()
+    assert preview_root(root).candidates == ()
     assert not root.exists()
 
 
@@ -48,7 +52,7 @@ def test_preview_lists_candidates_without_writing(tmp_path):
         (tmp_path / name / "output.pdf").touch()
     before = set(tmp_path.rglob("*"))
 
-    assert set(preview_root(tmp_path)) == {Path("候选.PDF"), Path("发票原件/原件.jpg")}
+    assert set(preview_root(tmp_path).candidates) == {Path("候选.PDF"), Path("发票原件/原件.jpg")}
     assert set(tmp_path.rglob("*")) == before
     assert sample.read_bytes() == b"sample"
 
@@ -60,7 +64,7 @@ def test_confirmed_initialization_preserves_original_and_existing_ledger(tmp_pat
     original.write_bytes(b"synthetic invoice")
     original_hash = sha256(original.read_bytes()).hexdigest()
 
-    result = initialize_root(root, selection=[Path("原件.pdf")])
+    result = initialize_root(root, selection=[Path("原件.pdf")], preview=preview_root(root))
     assert result.config.root_dir == root
     assert result.selected_files == (Path("原件.pdf"),)
     assert all((root / name).is_dir() for name in ("发票原件", "报销批次", "数据"))
@@ -69,7 +73,7 @@ def test_confirmed_initialization_preserves_original_and_existing_ledger(tmp_pat
     registered = register(repository)
     before = result.config.db_path.read_bytes()
 
-    initialize_root(root, selection=[])
+    initialize_root(root, selection=[], preview=preview_root(root))
 
     assert result.config.db_path.read_bytes() == before
     assert InvoiceRepository(result.config.db_path).get(registered.id) == registered
@@ -82,7 +86,7 @@ def test_initialize_rejects_unpreviewed_selection_without_writes(tmp_path):
     root = tmp_path / "发票管理"
 
     with pytest.raises(ValueError, match="selection"):
-        initialize_root(root, selection=[Path("../outside.pdf")])
+        initialize_root(root, selection=[Path("../outside.pdf")], preview=preview_root(root))
 
     assert not root.exists()
 
@@ -110,7 +114,7 @@ def test_initialization_preserves_corrupt_database(tmp_path, data):
     config.db_path.write_bytes(data)
 
     with pytest.raises(LedgerError, match="backup"):
-        initialize_root(tmp_path, selection=[])
+        initialize_root(tmp_path, selection=[], preview=preview_root(tmp_path))
 
     assert config.db_path.read_bytes() == data
 
@@ -238,3 +242,122 @@ def test_schema_enforces_states_and_batch_item_references(repository):
                 "INSERT INTO batch_items (batch_id, invoice_id, position) VALUES (?, ?, 0)",
                 ("absent", invoice.id),
             )
+
+
+def test_review_setup_requires_preview_even_with_empty_selection(tmp_path):
+    root = tmp_path / "new-root"
+
+    with pytest.raises(ValueError, match="preview"):
+        initialize_root(root, selection=[])
+
+    assert not root.exists()
+
+
+def test_review_setup_rejects_cross_root_and_unissued_previews(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    preview = preview_root(first)
+
+    with pytest.raises(ValueError, match="preview"):
+        initialize_root(second, selection=[], preview=preview)
+    with pytest.raises(ValueError, match="preview"):
+        initialize_root(first, selection=[], preview=replace(preview_root(first)))
+
+    assert not first.exists()
+    assert not second.exists()
+
+
+def test_review_setup_confirmation_is_single_use(tmp_path):
+    root = tmp_path / "new-root"
+    preview = preview_root(root)
+    result = initialize_root(root, selection=[], preview=preview)
+    assert result.config.db_path.is_file()
+
+    with pytest.raises(ValueError, match="preview"):
+        initialize_root(root, selection=[], preview=preview)
+
+
+def test_review_setup_rejects_stale_candidate_content(tmp_path):
+    candidate = tmp_path / "candidate.pdf"
+    candidate.write_bytes(b"old")
+    preview = preview_root(tmp_path)
+    candidate.write_bytes(b"replacement file")
+
+    with pytest.raises(ValueError, match="stale"):
+        initialize_root(tmp_path, selection=[candidate.name], preview=preview)
+
+    assert not AppConfig(tmp_path).data_dir.exists()
+
+
+def test_review_setup_rejects_replaced_root_with_empty_selection(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    preview = preview_root(root)
+    root.rename(tmp_path / "previous-root")
+    root.mkdir()
+
+    with pytest.raises(ValueError, match="stale"):
+        initialize_root(root, selection=[], preview=preview)
+
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("subdirectory", [False, True], ids=["root", "ancestor"])
+def test_review_setup_rejects_linked_root(tmp_path, subdirectory):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "linked"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    root = link / "new-root" if subdirectory else link
+
+    with pytest.raises(ValueError, match="link|reparse"):
+        preview_root(root)
+
+    assert list(target.iterdir()) == []
+
+
+def test_review_setup_rejects_linked_database_before_sqlite_opens(tmp_path, monkeypatch):
+    target = tmp_path / "outside.sqlite3"
+    InvoiceRepository(target).initialize()
+    linked_db = AppConfig(tmp_path / "root").db_path
+    linked_db.parent.mkdir(parents=True)
+    os.link(target, linked_db)
+    original = target.read_bytes()
+
+    def unexpected_connect(*args, **kwargs):
+        pytest.fail("SQLite opened a linked database")
+
+    monkeypatch.setattr(sqlite3, "connect", unexpected_connect)
+    with pytest.raises(LedgerError, match="link|reparse"):
+        InvoiceRepository(linked_db).initialize()
+    with pytest.raises(LedgerError, match="link|reparse"):
+        with connect(linked_db):
+            pytest.fail("Linked database connection opened")
+
+    assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["constraint", "index", "foreign_key"])
+def test_review_setup_rejects_altered_version_one_ledger(repository, change):
+    with closing(sqlite3.connect(repository.db_path)) as connection, connection:
+        if change == "constraint":
+            schema = connection.execute(
+                "SELECT sql FROM sqlite_schema WHERE name = 'invoices'"
+            ).fetchone()[0]
+            connection.execute("DROP TABLE invoices")
+            connection.execute(schema.replace("sha256 TEXT NOT NULL UNIQUE", "sha256 TEXT NOT NULL"))
+        elif change == "index":
+            connection.execute("CREATE INDEX unexpected_index ON invoices(state)")
+        else:
+            connection.execute(
+                "INSERT INTO batch_items (batch_id, invoice_id, position) VALUES ('missing', 'orphan', 0)"
+            )
+    before = repository.db_path.read_bytes()
+
+    with pytest.raises(LedgerError, match="backup"):
+        repository.initialize()
+
+    assert repository.db_path.read_bytes() == before

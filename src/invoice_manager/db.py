@@ -2,12 +2,15 @@
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from functools import cache
 from pathlib import Path
 import sqlite3
+import stat
+
+from .paths import absolute_path, directory_chain, is_reparse_point
 
 
 SCHEMA_VERSION = 1
-TABLES = {"invoices", "batches", "batch_items", "events"}
 SCHEMA = (
     """CREATE TABLE invoices (
         id TEXT PRIMARY KEY NOT NULL,
@@ -66,9 +69,48 @@ class LedgerError(RuntimeError):
     """A ledger could not be safely initialized or opened."""
 
 
+def _check_database_paths(path: Path) -> bool:
+    try:
+        directory_chain(path.parent)
+    except (ValueError, NotADirectoryError) as error:
+        raise LedgerError(f"Unsafe ledger directory for {path}: {error}") from error
+
+    exists = False
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = path.with_name(path.name + suffix)
+        try:
+            entry = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if is_reparse_point(entry) or entry.st_nlink > 1:
+            raise LedgerError(f"Ledger path is a link or reparse point: {candidate}")
+        if not stat.S_ISREG(entry.st_mode):
+            raise LedgerError(f"Ledger path is not a regular file: {candidate}")
+        if not suffix:
+            exists = True
+    return exists
+
+
+def _schema(connection: sqlite3.Connection) -> tuple[tuple, ...]:
+    rows = connection.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+    )
+    return tuple(tuple(row) for row in rows)
+
+
+@cache
+def _expected_schema() -> tuple[tuple, ...]:
+    with closing(sqlite3.connect(":memory:")) as reference:
+        for statement in SCHEMA:
+            reference.execute(statement)
+        return _schema(reference)
+
+
 @contextmanager
 def _connection(path: Path, mode: str) -> Iterator[sqlite3.Connection]:
-    uri = f"{path.absolute().as_uri()}?mode={mode}"
+    path = absolute_path(path)
+    _check_database_paths(path)
+    uri = f"{path.as_uri()}?mode={mode}"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
@@ -85,11 +127,9 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
 
 def initialize_database(path: Path) -> None:
     """Create the version 1 schema or validate the existing ledger in place."""
-    path = Path(path)
+    path = absolute_path(Path(path))
+    exists = _check_database_paths(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Capture existence before SQLite can create the file. A second initializer
-    # reads the version under the write lock after the first commits.
-    exists = path.exists()
     try:
         with _connection(path, "rw" if exists else "rwc") as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -100,12 +140,16 @@ def initialize_database(path: Path) -> None:
                 connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
             if version != SCHEMA_VERSION:
-                raise LedgerError(f"Ledger {path} has schema version {version}. Check your backup and app version.")
-            tables = {row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table'"
-            )}
-            integrity = connection.execute("PRAGMA quick_check").fetchone()[0]
-            if not TABLES <= tables or integrity != "ok":
-                raise LedgerError(f"Ledger {path} failed validation. Check your backup before recovery.")
+                raise LedgerError(
+                    f"Ledger {path} has schema version {version}. Check your backup and app version."
+                )
+            if _schema(connection) != _expected_schema():
+                raise LedgerError(f"Ledger {path} has an unexpected schema. Check your backup.")
+            integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign_key_violation = connection.execute("PRAGMA foreign_key_check").fetchone()
+            if integrity != "ok" or foreign_key_violation is not None:
+                raise LedgerError(f"Ledger {path} failed integrity validation. Check your backup.")
     except sqlite3.DatabaseError as error:
-        raise LedgerError(f"Cannot initialize ledger {path}. Check access and your backup before recovery.") from error
+        raise LedgerError(
+            f"Cannot initialize ledger {path}. Check access and your backup before recovery."
+        ) from error
